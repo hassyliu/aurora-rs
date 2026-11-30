@@ -1,0 +1,310 @@
+use axum::Json;
+use axum::extract::{Path, State};
+use rusqlite::params;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::servers::clean_limits;
+use super::{double_option, port_for, port_json, server_for};
+use crate::auth::{AdminUser, CurrentUser};
+use crate::db::{self, Port};
+use crate::error::{ApiResult, AppError};
+use crate::events::Event;
+use crate::state::AppState;
+use crate::worker::Job;
+
+pub async fn list(State(st): State<AppState>, CurrentUser(u): CurrentUser, Path(sid): Path<i64>) -> ApiResult<Json<Value>> {
+    let v = st
+        .db
+        .call(move |c| {
+            server_for(c, &u, sid)?;
+            let ports: Vec<Port> = if u.is_admin() {
+                db::list_ports(c, sid)?
+            } else {
+                let mut stmt = c.prepare(&format!(
+                    "SELECT {} FROM ports WHERE server_id = ?1 AND id IN (SELECT port_id FROM port_users WHERE user_id = ?2) ORDER BY num",
+                    Port::COLS
+                ))?;
+                stmt.query_map([sid, u.id], Port::from_row)?.collect::<rusqlite::Result<_>>()?
+            };
+            let out = ports.iter().map(|p| port_json(c, p, u.is_admin())).collect::<Result<Vec<_>, _>>()?;
+            Ok(out)
+        })
+        .await?;
+    Ok(Json(json!(v)))
+}
+
+pub async fn detail(State(st): State<AppState>, CurrentUser(u): CurrentUser, Path((sid, pid)): Path<(i64, i64)>) -> ApiResult<Json<Value>> {
+    let v = st
+        .db
+        .call(move |c| {
+            server_for(c, &u, sid)?;
+            let p = port_for(c, &u, sid, pid)?;
+            Ok(port_json(c, &p, u.is_admin())?)
+        })
+        .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+pub struct PortCreate {
+    num: i64,
+    external_num: Option<i64>,
+    notes: Option<String>,
+    config: Option<Value>,
+    is_active: Option<bool>,
+}
+
+fn check_num(n: i64, label: &str) -> Result<(), AppError> {
+    if !(1..=65535).contains(&n) {
+        return Err(AppError::bad_request(format!("{label}必须在 1-65535 之间")));
+    }
+    Ok(())
+}
+
+pub async fn create(State(st): State<AppState>, AdminUser(u): AdminUser, Path(sid): Path<i64>, Json(b): Json<PortCreate>) -> ApiResult<Json<Value>> {
+    check_num(b.num, "端口")?;
+    if let Some(e) = b.external_num {
+        check_num(e, "外部端口")?;
+    }
+    let cfg = clean_limits(&b.config.unwrap_or_else(|| json!({})));
+    let has_tc = cfg.get("egress_limit").is_some() || cfg.get("ingress_limit").is_some();
+    let v = st
+        .db
+        .call(move |c| {
+            server_for(c, &u, sid)?;
+            c.execute(
+                "INSERT INTO ports (server_id, num, external_num, notes, config, is_active) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![sid, b.num, b.external_num, b.notes, cfg, b.is_active.unwrap_or(true)],
+            )?;
+            let p = db::get_port(c, c.last_insert_rowid())?.expect("inserted");
+            Ok(port_json(c, &p, true)?)
+        })
+        .await?;
+    if has_tc {
+        st.worker.submit(sid, Job::Tc { port_id: v["id"].as_i64().unwrap_or(0) });
+    }
+    st.events.send(Event::Ports { server_id: sid });
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+pub struct PortBatch {
+    start: i64,
+    end: i64,
+    notes: Option<String>,
+}
+
+/// 批量添加连续端口（已存在的端口自动跳过）
+pub async fn create_batch(State(st): State<AppState>, AdminUser(u): AdminUser, Path(sid): Path<i64>, Json(b): Json<PortBatch>) -> ApiResult<Json<Value>> {
+    check_num(b.start, "起始端口")?;
+    check_num(b.end, "结束端口")?;
+    if b.end < b.start || b.end - b.start > 2000 {
+        return Err(AppError::bad_request("端口范围无效（一次最多 2000 个）"));
+    }
+    let (created, skipped) = st
+        .db
+        .call(move |c| {
+            server_for(c, &u, sid)?;
+            let tx = c.transaction()?;
+            let (mut created, mut skipped) = (0, 0);
+            for n in b.start..=b.end {
+                let r = tx.execute(
+                    "INSERT OR IGNORE INTO ports (server_id, num, notes) VALUES (?1, ?2, ?3)",
+                    params![sid, n, b.notes],
+                )?;
+                if r > 0 { created += 1 } else { skipped += 1 }
+            }
+            tx.commit()?;
+            Ok((created, skipped))
+        })
+        .await?;
+    st.events.send(Event::Ports { server_id: sid });
+    Ok(Json(json!({ "created": created, "skipped": skipped })))
+}
+
+#[derive(Deserialize)]
+pub struct PortEdit {
+    #[serde(default, deserialize_with = "double_option")]
+    notes: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    external_num: Option<Option<i64>>,
+    is_active: Option<bool>,
+    config: Option<Value>,
+}
+
+pub async fn update(
+    State(st): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path((sid, pid)): Path<(i64, i64)>,
+    Json(b): Json<PortEdit>,
+) -> ApiResult<Json<Value>> {
+    if let Some(Some(e)) = b.external_num {
+        check_num(e, "外部端口")?;
+    }
+    let admin = u.is_admin();
+    let (v, tc_changed) = st
+        .db
+        .call(move |c| {
+            server_for(c, &u, sid)?;
+            let old = port_for(c, &u, sid, pid)?;
+            let tx = c.transaction()?;
+            if let Some(n) = b.notes {
+                tx.execute("UPDATE ports SET notes = ?1 WHERE id = ?2", params![n, pid])?;
+            }
+            let mut tc_changed = false;
+            // 普通用户只能修改备注（与旧版 PortEditBase 一致）
+            if admin {
+                if let Some(e) = b.external_num {
+                    tx.execute("UPDATE ports SET external_num = ?1 WHERE id = ?2", params![e, pid])?;
+                }
+                if let Some(a) = b.is_active {
+                    tx.execute("UPDATE ports SET is_active = ?1 WHERE id = ?2", params![a, pid])?;
+                }
+                if let Some(cfg) = b.config {
+                    let cfg = clean_limits(&cfg);
+                    tc_changed = old.config.get("egress_limit") != cfg.get("egress_limit")
+                        || old.config.get("ingress_limit") != cfg.get("ingress_limit");
+                    tx.execute("UPDATE ports SET config = ?1 WHERE id = ?2", params![cfg, pid])?;
+                }
+            }
+            tx.commit()?;
+            let p = db::get_port(c, pid)?.expect("exists");
+            Ok((port_json(c, &p, admin)?, tc_changed))
+        })
+        .await?;
+    if tc_changed {
+        st.worker.submit(sid, Job::Tc { port_id: pid });
+    }
+    st.events.send(Event::Ports { server_id: sid });
+    Ok(Json(v))
+}
+
+pub async fn remove(State(st): State<AppState>, AdminUser(u): AdminUser, Path((sid, pid)): Path<(i64, i64)>) -> ApiResult<Json<Value>> {
+    let (port, had_rule) = st
+        .db
+        .call(move |c| {
+            server_for(c, &u, sid)?;
+            let p = port_for(c, &u, sid, pid)?;
+            let had_rule = db::get_rule_by_port(c, pid)?.is_some();
+            c.execute("DELETE FROM ports WHERE id = ?1", [pid])?;
+            Ok((p, had_rule))
+        })
+        .await?;
+    if had_rule {
+        st.worker.submit(sid, Job::CleanPort { port_num: port.num, update_traffic: false });
+    }
+    if port.cfg_i64("egress_limit").is_some() || port.cfg_i64("ingress_limit").is_some() {
+        st.worker.submit(sid, Job::RemoveTc { port_num: port.num });
+    }
+    st.events.send(Event::Ports { server_id: sid });
+    st.events.send(Event::Users);
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn reset_usage(State(st): State<AppState>, AdminUser(u): AdminUser, Path((sid, pid)): Path<(i64, i64)>) -> ApiResult<Json<Value>> {
+    st.db.call(move |c| port_for(c, &u, sid, pid).map(|_| ()).map_err(Into::into)).await?;
+    st.worker.submit(sid, Job::ResetUsage { port_id: pid });
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---- 端口用户 ----
+
+pub async fn list_users(State(st): State<AppState>, AdminUser(u): AdminUser, Path((sid, pid)): Path<(i64, i64)>) -> ApiResult<Json<Value>> {
+    let v = st
+        .db
+        .call(move |c| {
+            let p = port_for(c, &u, sid, pid)?;
+            Ok(port_json(c, &p, true)?["users"].clone())
+        })
+        .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+pub struct AddPortUser {
+    user_id: i64,
+    config: Option<Value>,
+}
+
+/// 分配端口给用户（同时把用户加入服务器用户，与旧版一致）
+pub async fn add_user(
+    State(st): State<AppState>,
+    AdminUser(me): AdminUser,
+    Path((sid, pid)): Path<(i64, i64)>,
+    Json(b): Json<AddPortUser>,
+) -> ApiResult<Json<Value>> {
+    st.db
+        .call(move |c| {
+            port_for(c, &me, sid, pid)?;
+            let u = db::get_user(c, b.user_id)?.ok_or_else(|| AppError::not_found("用户不存在"))?;
+            if !me.is_superuser && (u.is_ops || u.is_superuser) {
+                return Err(AppError::forbidden("运维只能分配普通用户").into());
+            }
+            let exists: i64 = c.query_row(
+                "SELECT count(*) FROM port_users WHERE port_id = ?1 AND user_id = ?2",
+                [pid, b.user_id],
+                |r| r.get(0),
+            )?;
+            if exists > 0 {
+                return Err(AppError::conflict("该用户已分配此端口").into());
+            }
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT INTO port_users (port_id, user_id, config) VALUES (?1, ?2, ?3)",
+                params![pid, b.user_id, b.config.unwrap_or_else(|| json!({}))],
+            )?;
+            tx.execute("INSERT OR IGNORE INTO server_users (server_id, user_id) VALUES (?1, ?2)", params![sid, b.user_id])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+    st.events.send(Event::Ports { server_id: sid });
+    st.events.send(Event::Users);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct EditPortUser {
+    config: Option<Value>,
+}
+
+pub async fn update_user(
+    State(st): State<AppState>,
+    AdminUser(me): AdminUser,
+    Path((sid, pid, uid)): Path<(i64, i64, i64)>,
+    Json(b): Json<EditPortUser>,
+) -> ApiResult<Json<Value>> {
+    st.db
+        .call(move |c| {
+            port_for(c, &me, sid, pid)?;
+            let n = c.execute(
+                "UPDATE port_users SET config = ?1 WHERE port_id = ?2 AND user_id = ?3",
+                params![b.config.unwrap_or_else(|| json!({})), pid, uid],
+            )?;
+            if n == 0 {
+                return Err(AppError::not_found("该用户未分配此端口").into());
+            }
+            Ok(())
+        })
+        .await?;
+    st.events.send(Event::Ports { server_id: sid });
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn remove_user(
+    State(st): State<AppState>,
+    AdminUser(me): AdminUser,
+    Path((sid, pid, uid)): Path<(i64, i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    st.db
+        .call(move |c| {
+            port_for(c, &me, sid, pid)?;
+            c.execute("DELETE FROM port_users WHERE port_id = ?1 AND user_id = ?2", [pid, uid])?;
+            Ok(())
+        })
+        .await?;
+    st.events.send(Event::Ports { server_id: sid });
+    st.events.send(Event::Users);
+    Ok(Json(json!({ "ok": true })))
+}

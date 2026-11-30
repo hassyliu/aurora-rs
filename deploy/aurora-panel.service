@@ -1,0 +1,18 @@
+# 极光面板（Rust 版）systemd 服务
+# 注意：不要命名为 aurora@.service —— 那是被控机上转发服务用的模板名
+[Unit]
+Description=Aurora Admin Panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/aurora/aurora --data-dir /opt/aurora/data --listen 127.0.0.1:18000
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+LimitNOFILE=65535
+Environment=AURORA_LOG=info
+
+[Install]
+WantedBy=multi-user.target
