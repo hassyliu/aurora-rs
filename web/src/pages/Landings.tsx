@@ -133,7 +133,7 @@ function LandingRow({ l, onEdit }: { l: Landing; onEdit: () => void }) {
               <Link
                 key={u.port_id}
                 to={`/servers/${u.server_id}?port=${u.port_id}`}
-                className="inline-flex items-center gap-1 rounded-[5px] bg-sunken px-1.5 py-0.5 text-[12px] text-ink-2 hover:text-accent hover:no-underline"
+                className="inline-flex items-center gap-1 rounded-[5px] bg-sunken px-1.5 py-0.5 text-[12px] text-ink-2 transition-colors hover:bg-raised hover:text-ink"
               >
                 {u.server_name}
                 <span className="font-mono text-muted">:{u.port}</span>
@@ -247,7 +247,7 @@ export function LandingModal({ landing, groups, onClose, onSaved }: { landing?: 
       >
         <div className="grid2">
           <Field label="名称">
-            <Input required autoFocus value={v.name} onChange={(e) => setV({ ...v, name: e.target.value })} placeholder="例如：香港 HKT 01" maxLength={64} />
+            <Input required data-autofocus value={v.name} onChange={(e) => setV({ ...v, name: e.target.value })} placeholder="例如：香港 HKT 01" maxLength={64} />
           </Field>
           <Field label="分组" hint="可选，用来归类，例如地区或线路">
             <Input list={listId} value={v.group} onChange={(e) => setV({ ...v, group: e.target.value })} placeholder="未分组" maxLength={32} />

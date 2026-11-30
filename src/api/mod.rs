@@ -54,6 +54,8 @@ pub fn router() -> Router<AppState> {
         // 端口
         .route("/api/servers/{server_id}/ports", get(ports::list).post(ports::create))
         .route("/api/servers/{server_id}/ports/batch", post(ports::create_batch))
+        .route("/api/servers/{server_id}/ports/batch-delete", post(ports::remove_batch))
+        .route("/api/servers/{server_id}/ports/batch-users", post(ports::users_batch))
         .route(
             "/api/servers/{server_id}/ports/{port_id}",
             get(ports::detail).put(ports::update).delete(ports::remove),

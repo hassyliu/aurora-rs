@@ -1,9 +1,10 @@
 @import "tailwindcss";
-@import "@fontsource-variable/onest";
-@import "@fontsource-variable/jetbrains-mono";
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
 
 /* ==========================================================================
-   设计令牌：冷灰底 + 极光青单一强调色。颜色用 light-dark()，跟随 color-scheme。
+   设计令牌：Linear / Vercel 式极简 —— 中性黑白灰 + 细边框，主操作用墨色（黑/白），
+   极光青只做点缀（品牌、焦点环、运行中的流动线）。颜色用 light-dark()，跟随 color-scheme。
    配色切换通过 <meta name="color-scheme">（见 index.html 与 src/theme.ts）。
    ========================================================================== */
 :root {
@@ -15,32 +16,36 @@
     color-scheme: light;
   }
 
-  --canvas: light-dark(#f2f4f6, #0c0f12);
-  --surface: light-dark(#ffffff, #13171b);
-  --raised: light-dark(#f7f8fa, #1a1f24);
-  --sunken: light-dark(#eceff2, #0f1316);
-  --ink: light-dark(#0f1419, #e4e8ec);
-  --ink-2: light-dark(#38414b, #bfc6ce);
-  --muted: light-dark(#66707c, #8a94a0);
-  --faint: light-dark(#98a1ac, #5d6772);
-  --line: light-dark(#e2e6ea, #242a31);
-  --line-strong: light-dark(#ccd2d9, #333b45);
-  --accent: light-dark(#0a8a7e, #3ad0bb);
+  --canvas: light-dark(#fafafa, #0a0a0a);
+  --surface: light-dark(#ffffff, #111111);
+  --raised: light-dark(#f4f4f5, #1a1a1a);
+  --sunken: light-dark(#f0f0f1, #161616);
+  --ink: light-dark(#171717, #ededed);
+  --ink-2: light-dark(#3f3f46, #c7c7c7);
+  --muted: light-dark(#71717a, #a1a1a1);
+  --faint: light-dark(#a1a1aa, #6b6b6b);
+  --line: light-dark(#ebebeb, #222222);
+  --line-strong: light-dark(#dcdcde, #303030);
+  /* 主操作：墨色按钮 */
+  --primary: light-dark(#171717, #ededed);
+  --primary-ink: light-dark(#ffffff, #0a0a0a);
+  --accent: light-dark(#0b8f83, #2fd4bd);
   --accent-ink: light-dark(#ffffff, #03211d);
-  --ok: light-dark(#16895a, #43cf8f);
-  --warn: light-dark(#a46405, #e8b54f);
-  --bad: light-dark(#c92f3b, #f26a73);
-  --info: light-dark(#2d63d4, #7aa7ff);
-  --violet: light-dark(#6a4ddb, #a998ff);
-  --idle: light-dark(#b7bfc8, #48525d);
+  --ok: light-dark(#1a7f4b, #3ecf8e);
+  --warn: light-dark(#a35c00, #f0b44c);
+  --bad: light-dark(#d1242f, #ff6369);
+  --info: light-dark(#0068d6, #52a8ff);
+  --violet: light-dark(#6e56cf, #a594ff);
+  --idle: light-dark(#c4c4c8, #3f3f3f);
+  --ring: light-dark(rgb(23 23 23 / 0.14), rgb(237 237 237 / 0.18));
 
-  accent-color: var(--accent);
+  accent-color: var(--primary);
   scrollbar-color: var(--line-strong) transparent;
 }
 
 @theme inline {
-  --font-sans: "Onest Variable", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono Variable", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --font-sans: "Geist Variable", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
   --color-canvas: var(--canvas);
   --color-surface: var(--surface);
@@ -52,6 +57,8 @@
   --color-faint: var(--faint);
   --color-line: var(--line);
   --color-line-strong: var(--line-strong);
+  --color-primary: var(--primary);
+  --color-primary-ink: var(--primary-ink);
   --color-accent: var(--accent);
   --color-accent-ink: var(--accent-ink);
   --color-ok: var(--ok);
@@ -61,13 +68,14 @@
   --color-violet: var(--violet);
   --color-idle: var(--idle);
 
-  --radius-ctl: 7px;
-  --radius-box: 11px;
+  --radius-ctl: 6px;
+  --radius-box: 10px;
 }
 
 @layer base {
   html {
     -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
   }
   body {
     margin: 0;
@@ -78,17 +86,27 @@
     line-height: 1.55;
     font-feature-settings: "tnum" 1;
     -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  button,
+  a,
+  label,
+  summary,
+  [role="button"] {
+    touch-action: manipulation;
   }
   h1,
   h2,
   h3 {
     margin: 0;
-    font-weight: 620;
-    letter-spacing: -0.01em;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    text-wrap: balance;
   }
   h1 {
-    font-size: 22px;
-    line-height: 1.25;
+    font-size: 20px;
+    line-height: 1.3;
+    letter-spacing: -0.025em;
   }
   h2 {
     font-size: 16px;
@@ -99,32 +117,56 @@
   p {
     margin: 0;
   }
+  /* 链接：墨色 + 细下划线，悬停加深（Vercel 风格，不用彩色链接） */
   a {
-    color: var(--accent);
+    color: inherit;
     text-decoration: none;
   }
-  a:hover {
+  /* 正文里的链接（没有自定义 class 的） */
+  a:not([class]) {
+    color: var(--ink);
     text-decoration: underline;
+    text-decoration-color: var(--line-strong);
     text-underline-offset: 3px;
+    transition: text-decoration-color 0.15s;
+  }
+  a:not([class]):hover {
+    text-decoration-color: currentColor;
   }
   :focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
   ::selection {
-    background: color-mix(in oklab, var(--accent) 28%, transparent);
+    background: color-mix(in oklab, var(--accent) 26%, transparent);
   }
   details > summary {
     cursor: pointer;
+  }
+  hr {
+    border: 0;
+    border-top: 1px solid var(--line);
+  }
+  /* 原生下拉在深色模式下也要有明确的背景和文字色 */
+  select,
+  option,
+  optgroup {
+    background-color: var(--surface);
+    color: var(--ink);
+  }
+  input[type="checkbox"] {
+    accent-color: var(--primary);
   }
 
   /* 原生 dialog：弹窗与右侧抽屉 */
   dialog {
     padding: 0;
-    border: 1px solid var(--line);
+    border: 1px solid var(--line-strong);
     color: var(--ink);
     background: var(--surface);
-    box-shadow: 0 24px 60px -20px rgb(0 0 0 / 0.35);
+    box-shadow:
+      0 0 0 1px rgb(0 0 0 / 0.02),
+      0 16px 48px -12px rgb(0 0 0 / 0.28);
   }
   dialog:modal {
     overscroll-behavior: contain;
@@ -132,7 +174,8 @@
   dialog::backdrop {
     overflow: hidden;
     overscroll-behavior: contain;
-    background: rgb(8 12 16 / 0.42);
+    background: rgb(0 0 0 / 0.5);
+    backdrop-filter: blur(2px);
   }
 }
 
@@ -195,13 +238,13 @@
     word-break: break-word;
   }
   .note-box {
-    background: color-mix(in oklab, var(--info) 9%, var(--surface));
-    border: 1px solid color-mix(in oklab, var(--info) 25%, transparent);
+    background: var(--raised);
+    border: 1px solid var(--line);
     color: var(--ink-2);
   }
   .err-box {
-    background: color-mix(in oklab, var(--bad) 8%, var(--surface));
-    border: 1px solid color-mix(in oklab, var(--bad) 30%, transparent);
+    background: color-mix(in oklab, var(--bad) 7%, var(--surface));
+    border: 1px solid color-mix(in oklab, var(--bad) 28%, transparent);
     color: var(--bad);
   }
 
@@ -242,28 +285,35 @@
 
   /* 控件基础 */
   .ctl {
-    height: 34px;
+    height: 32px;
     width: 100%;
     min-width: 0;
     border: 1px solid var(--line-strong);
     border-radius: var(--radius-ctl);
-    background: var(--surface);
+    background-color: var(--surface);
     color: var(--ink);
     padding-inline: 10px;
     font: inherit;
     font-size: 13.5px;
-    transition: border-color 0.12s, box-shadow 0.12s;
+    transition:
+      border-color 0.15s,
+      box-shadow 0.15s;
   }
   .ctl::placeholder {
     color: var(--faint);
   }
   .ctl:hover:not(:disabled) {
-    border-color: color-mix(in oklab, var(--ink) 30%, var(--line-strong));
+    border-color: color-mix(in oklab, var(--ink) 28%, var(--line-strong));
   }
+  /* 焦点：墨色边框 + 柔和外圈（替代 outline） */
   .ctl:focus-visible {
     outline: none;
-    border-color: var(--accent);
-    box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 22%, transparent);
+    border-color: color-mix(in oklab, var(--ink) 55%, transparent);
+    box-shadow: 0 0 0 3px var(--ring);
+  }
+  .ctl[aria-invalid="true"],
+  .ctl:user-invalid {
+    border-color: var(--bad);
   }
   .ctl:disabled {
     background: var(--sunken);
@@ -306,12 +356,18 @@
     pointer-events: none;
     z-index: 5;
     background: var(--surface);
-    border: 1px solid var(--line);
+    border: 1px solid var(--line-strong);
     border-radius: var(--radius-ctl);
     padding: 6px 9px;
     font-size: 12px;
     white-space: nowrap;
-    box-shadow: 0 6px 20px -8px rgb(0 0 0 / 0.3);
+    box-shadow: 0 8px 24px -10px rgb(0 0 0 / 0.25);
+  }
+
+  /* 长列表：屏幕外的行跳过渲染 */
+  .lazy-row {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 60px;
   }
 
   /* 加载指示 */
@@ -328,14 +384,15 @@
 
 /* 抽屉：从右侧滑入；弹窗：轻微放大淡入（只在打开时） */
 dialog.drawer[open] {
-  animation: drawer-in 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: drawer-in 0.24s cubic-bezier(0.16, 1, 0.3, 1);
 }
 dialog.modal[open] {
-  animation: modal-in 0.16s ease-out;
+  transform-origin: center;
+  animation: modal-in 0.18s cubic-bezier(0.16, 1, 0.3, 1);
 }
 @keyframes drawer-in {
   from {
-    transform: translateX(32px);
+    transform: translateX(24px);
     opacity: 0;
   }
 }
@@ -347,7 +404,7 @@ dialog.modal[open] {
 }
 @keyframes modal-in {
   from {
-    transform: scale(0.97);
+    transform: translateY(4px) scale(0.98);
     opacity: 0;
   }
 }
@@ -418,6 +475,9 @@ dialog.modal[open] {
 }
 [cmdk-item][data-selected="true"] {
   background: var(--raised);
+  color: var(--ink);
+}
+[cmdk-item][data-selected="true"] svg {
   color: var(--ink);
 }
 [cmdk-item] svg {

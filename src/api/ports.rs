@@ -308,3 +308,105 @@ pub async fn remove_user(
     st.events.send(Event::Users);
     Ok(Json(json!({ "ok": true })))
 }
+
+// ---- 批量操作 ----
+
+#[derive(Deserialize)]
+pub struct PortIds {
+    port_ids: Vec<i64>,
+}
+
+fn check_ids(ids: &mut Vec<i64>) -> Result<(), AppError> {
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Err(AppError::bad_request("请先选择端口"));
+    }
+    if ids.len() > 2000 {
+        return Err(AppError::bad_request("一次最多操作 2000 个端口"));
+    }
+    Ok(())
+}
+
+/// 批量删除端口：先全部检查权限，有一个不合法就整体拒绝
+pub async fn remove_batch(State(st): State<AppState>, AdminUser(u): AdminUser, Path(sid): Path<i64>, Json(mut b): Json<PortIds>) -> ApiResult<Json<Value>> {
+    check_ids(&mut b.port_ids)?;
+    let removed = st
+        .db
+        .call(move |c| {
+            server_for(c, &u, sid)?;
+            let tx = c.transaction()?;
+            let mut removed = Vec::with_capacity(b.port_ids.len());
+            for pid in &b.port_ids {
+                let p = port_for(&tx, &u, sid, *pid)?;
+                let had_rule = db::get_rule_by_port(&tx, *pid)?.is_some();
+                removed.push((p, had_rule));
+            }
+            for (p, _) in &removed {
+                tx.execute("DELETE FROM ports WHERE id = ?1", [p.id])?;
+            }
+            tx.commit()?;
+            Ok(removed)
+        })
+        .await?;
+    for (port, had_rule) in &removed {
+        if *had_rule {
+            st.worker.submit(sid, Job::CleanPort { port_num: port.num, update_traffic: false });
+        }
+        if port.cfg_i64("egress_limit").is_some() || port.cfg_i64("ingress_limit").is_some() {
+            st.worker.submit(sid, Job::RemoveTc { port_num: port.num });
+        }
+    }
+    st.events.send(Event::Ports { server_id: sid });
+    st.events.send(Event::Users);
+    Ok(Json(json!({ "removed": removed.len() })))
+}
+
+#[derive(Deserialize)]
+pub struct BatchUsers {
+    port_ids: Vec<i64>,
+    user_id: i64,
+    /// add（分配）或 remove（取消分配）
+    action: String,
+}
+
+/// 批量把多个端口分配给同一个用户 / 取消分配；已分配（或本来就没分配）的端口自动跳过
+pub async fn users_batch(State(st): State<AppState>, AdminUser(me): AdminUser, Path(sid): Path<i64>, Json(mut b): Json<BatchUsers>) -> ApiResult<Json<Value>> {
+    check_ids(&mut b.port_ids)?;
+    let add = match b.action.as_str() {
+        "add" => true,
+        "remove" => false,
+        _ => return Err(AppError::bad_request("action 只能是 add 或 remove")),
+    };
+    let (changed, skipped) = st
+        .db
+        .call(move |c| {
+            server_for(c, &me, sid)?;
+            let u = db::get_user(c, b.user_id)?.ok_or_else(|| AppError::not_found("用户不存在"))?;
+            if add && !me.is_superuser && (u.is_ops || u.is_superuser) {
+                return Err(AppError::forbidden("运维只能分配普通用户").into());
+            }
+            let tx = c.transaction()?;
+            for pid in &b.port_ids {
+                port_for(&tx, &me, sid, *pid)?;
+            }
+            let (mut changed, mut skipped) = (0, 0);
+            for pid in &b.port_ids {
+                let n = if add {
+                    tx.execute("INSERT OR IGNORE INTO port_users (port_id, user_id, config) VALUES (?1, ?2, '{}')", params![pid, b.user_id])?
+                } else {
+                    tx.execute("DELETE FROM port_users WHERE port_id = ?1 AND user_id = ?2", params![pid, b.user_id])?
+                };
+                if n > 0 { changed += 1 } else { skipped += 1 }
+            }
+            if add && changed > 0 {
+                tx.execute("INSERT OR IGNORE INTO server_users (server_id, user_id) VALUES (?1, ?2)", params![sid, b.user_id])?;
+            }
+            tx.commit()?;
+            Ok((changed, skipped))
+        })
+        .await?;
+    st.events.send(Event::Ports { server_id: sid });
+    st.events.send(Event::Users);
+    Ok(Json(json!({ "changed": changed, "skipped": skipped })))
+}

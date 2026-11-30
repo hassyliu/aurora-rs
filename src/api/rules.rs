@@ -57,8 +57,11 @@ async fn save(st: &AppState, user: db::User, sid: i64, pid: i64, b: RuleBody, cr
             let mut raw = b.config.clone();
             let landing = super::landings::resolve_for_rule(c, &user, &method, &mut raw, existing.as_ref())?;
             let mut config = validate(&method, &raw, &port).map_err(AppError::bad_request)?;
+            // 只有校验后仍使用 remote_address 的配置才记录落地引用（如 gost 自定义节点模式不使用）
             if let (Some(id), Some(m)) = (landing, config.as_object_mut()) {
-                m.insert("landing_id".into(), json!(id));
+                if m.contains_key("remote_address") {
+                    m.insert("landing_id".into(), json!(id));
+                }
             }
             if create {
                 c.execute(

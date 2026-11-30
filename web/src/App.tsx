@@ -78,13 +78,19 @@ function Shell() {
   }, [loc.pathname]);
 
   return (
-    <div className="min-h-dvh lg:grid lg:grid-cols-[244px_minmax(0,1fr)]">
-      <aside className="sticky top-0 hidden h-dvh border-r border-line bg-surface lg:block">
+    <div className="min-h-dvh lg:grid lg:grid-cols-[240px_minmax(0,1fr)]">
+      <a
+        href="#main"
+        className="fixed left-3 top-3 z-50 -translate-y-16 rounded-ctl bg-primary px-3 py-2 text-[13px] font-[550] text-primary-ink transition-transform focus-visible:translate-y-0"
+      >
+        跳到主要内容
+      </a>
+      <aside className="sticky top-0 hidden h-dvh border-r border-line bg-canvas lg:block">
         <Sidebar onSearch={openPalette} />
       </aside>
 
       {/* 窄屏：顶栏 + 左侧抽屉 */}
-      <div className="sticky top-0 z-20 flex h-13 items-center gap-2 border-b border-line bg-surface/90 px-3 backdrop-blur lg:hidden">
+      <div className="sticky top-0 z-20 flex h-13 items-center gap-2 border-b border-line bg-canvas/80 px-3 backdrop-blur-md lg:hidden">
         <button
           type="button"
           className="inline-flex size-9 items-center justify-center rounded-ctl text-ink-2 hover:bg-raised"
@@ -94,7 +100,7 @@ function Shell() {
           <IconMenu className="size-5" />
         </button>
         <BrandMark />
-        <b className="text-[14.5px]">极光面板</b>
+        <b className="text-[14px] font-[600] tracking-[-0.01em]">极光面板</b>
         <span className="flex-1" />
         <button
           type="button"
@@ -112,7 +118,7 @@ function Shell() {
         />
       </NavDrawer>
 
-      <main className="mx-auto w-full max-w-[1240px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+      <main id="main" tabIndex={-1} className="mx-auto w-full max-w-[1200px] px-4 py-6 outline-none sm:px-6 lg:px-10 lg:py-9">
         <ErrorBoundary resetKey={loc.pathname}>
           <Routes>
             <Route path="/" element={<DashboardPage />} />
@@ -167,10 +173,10 @@ function NavDrawer({
 
 const navItem = ({ isActive }: { isActive: boolean }) =>
   cls(
-    "flex h-8 items-center gap-2.5 rounded-ctl px-2.5 text-[13.5px] transition-colors hover:no-underline [&_svg]:size-4 [&_svg]:flex-none",
+    "flex h-8 items-center gap-2.5 rounded-ctl px-2.5 text-[13.5px] transition-colors [&_svg]:size-4 [&_svg]:flex-none",
     isActive
-      ? "bg-raised font-[580] text-ink [&_svg]:text-accent"
-      : "text-ink-2 hover:bg-raised hover:text-ink [&_svg]:text-muted",
+      ? "bg-surface font-[550] text-ink shadow-[0_0_0_1px_var(--line-strong),0_1px_2px_rgb(0_0_0/0.04)] [&_svg]:text-ink"
+      : "text-muted hover:bg-raised hover:text-ink [&_svg]:text-faint hover:[&_svg]:text-ink-2",
   );
 
 function Sidebar({
@@ -192,9 +198,11 @@ function Sidebar({
     <div className="flex h-full flex-col">
       <div className="flex h-14 flex-none items-center gap-2.5 px-4">
         <BrandMark />
-        <span className="text-[15px] font-[650] tracking-tight">极光面板</span>
+        <span className="text-[14px] font-[600] tracking-[-0.01em]">极光面板</span>
         {pub.data && (
-          <span className="text-[11.5px] text-faint">{pub.data.version}</span>
+          <span translate="no" className="rounded-full border border-line px-1.5 font-mono text-[10.5px] leading-4 text-faint">
+            v{pub.data.version}
+          </span>
         )}
         <span className="flex-1" />
         {onClose && (
@@ -213,10 +221,10 @@ function Sidebar({
         <button
           type="button"
           onClick={onSearch}
-          className="flex h-8 w-full items-center gap-2 rounded-ctl border border-line bg-canvas px-2.5 text-[13px] text-muted transition-colors hover:border-line-strong hover:text-ink-2"
+          className="flex h-8 w-full items-center gap-2 rounded-ctl border border-line-strong bg-surface px-2.5 text-[13px] text-faint transition-colors hover:border-[color-mix(in_oklab,var(--ink)_24%,var(--line-strong))] hover:text-ink-2"
         >
           <IconSearch className="size-4" />
-          搜索或跳转
+          搜索或跳转…
           <span className="ml-auto">
             <Kbd>{PALETTE_KEY}</Kbd>
           </span>
@@ -247,9 +255,9 @@ function Sidebar({
 
       {list.length > 0 && (
         <>
-          <div className="mt-5 flex items-baseline justify-between px-5 pb-1.5 text-[12px] text-muted">
+          <div className="mt-6 flex items-baseline justify-between px-5 pb-1.5 text-[11.5px] font-[550] text-faint">
             <span>服务器</span>
-            <span>
+            <span className="font-mono font-normal">
               {online}/{list.length} 在线
             </span>
           </div>
@@ -279,9 +287,12 @@ function Sidebar({
             <button
               type="button"
               onClick={t}
-              className="flex w-full items-center gap-2.5 rounded-ctl p-1.5 text-left hover:bg-raised"
+              className="flex w-full items-center gap-2.5 rounded-ctl p-1.5 text-left transition-colors hover:bg-raised"
             >
-              <span className="inline-flex size-8 flex-none items-center justify-center rounded-full bg-accent/14 text-[13px] font-[650] text-accent">
+              <span
+                aria-hidden
+                className="inline-flex size-7 flex-none items-center justify-center rounded-full bg-[linear-gradient(135deg,var(--accent),var(--violet))] text-[12px] font-[600] text-white"
+              >
                 {me.email.slice(0, 1).toUpperCase()}
               </span>
               <span className="min-w-0 flex-1">
@@ -300,7 +311,7 @@ function Sidebar({
               <NavLink
                 to="/profile"
                 onClick={close}
-                className="flex items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-[13px] text-ink-2 hover:bg-raised hover:text-ink hover:no-underline [&_svg]:size-4"
+                className="flex items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-[13px] text-ink-2 hover:bg-raised hover:text-ink [&_svg]:size-4"
               >
                 <IconUser /> 个人资料
               </NavLink>

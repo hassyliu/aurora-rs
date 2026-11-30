@@ -71,7 +71,7 @@ export function UsersPage() {
               {list.map((u: UserRow) => (
                 <tr key={u.id} className="cursor-pointer border-b border-line last:border-0 hover:bg-raised/70 [&>td]:px-4 [&>td]:py-2.5" onClick={() => nav(`/users/${u.id}`)}>
                   <td>
-                    <Link to={`/users/${u.id}`} className="font-[560] text-ink" onClick={(e) => e.stopPropagation()}>
+                    <Link to={`/users/${u.id}`} className="font-[560] text-ink hover:underline hover:underline-offset-3" onClick={(e) => e.stopPropagation()}>
                       {u.email}
                     </Link>
                     {!u.is_active && (

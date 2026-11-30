@@ -284,7 +284,7 @@ export function AddPortModal({ server, open, onClose, onCreated }: { server: Ser
           <>
             <div className="grid2">
               <Field label="监听端口">
-                <NumberInput required value={num} onChange={setNum} placeholder="10000" autoFocus />
+                <NumberInput required value={num} onChange={setNum} placeholder="10000" data-autofocus />
               </Field>
               <Field label="对外端口" hint="NAT 机器才需要">
                 <NumberInput value={ext} onChange={setExt} placeholder="同监听端口" />

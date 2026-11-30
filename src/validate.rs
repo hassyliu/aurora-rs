@@ -42,6 +42,9 @@ pub const SS_ENCRYPTIONS: &[&str] = &[
     "salsa20",
 ];
 
+/// gost 引导模式可选的 relay 隧道传输协议
+pub const GOST_PROTOCOLS: &[&str] = &["tls", "mtls", "ws", "mws", "wss", "mwss", "kcp", "quic", "ssh"];
+
 type R<T> = Result<T, String>;
 
 fn get_str(c: &Map<String, Value>, k: &str) -> Option<String> {
@@ -171,6 +174,28 @@ pub fn validate(method: &str, config: &Value, port: &Port) -> R<Value> {
         }
         "gost" => {
             let retries = get_int(&c, "Retries")?.unwrap_or(0).clamp(0, 10);
+            let mode = get_str(&c, "mode").unwrap_or_else(|| "custom".into());
+            if mode != "custom" {
+                let mode = one_of(&mode, &["forward", "client", "server"], "gost 模式")?;
+                let label = match mode.as_str() {
+                    "client" => "隧道服务端",
+                    "server" => "落地",
+                    _ => "目标",
+                };
+                let mut m = Map::new();
+                m.insert("Retries".into(), json!(retries));
+                m.insert("mode".into(), json!(mode));
+                m.insert("remote_address".into(), json!(check_host(&req_str(&c, "remote_address", &format!("{label}地址"))?, &format!("{label}地址"))?));
+                m.insert("remote_port".into(), json!(req_port(&c, "remote_port", &format!("{label}端口"))?));
+                if mode != "server" {
+                    m.insert("type".into(), json!(forward_type(&c)));
+                }
+                if mode != "forward" {
+                    let proto = get_str(&c, "protocol").unwrap_or_else(|| "tls".into()).to_lowercase();
+                    m.insert("protocol".into(), json!(one_of(&proto, GOST_PROTOCOLS, "隧道协议")?));
+                }
+                return Ok(Value::Object(m));
+            }
             let serve = node_list(&c, "ServeNodes")?;
             if serve.is_empty() {
                 return Err("请至少填写一个本地服务配置（ServeNodes）".into());
@@ -543,6 +568,23 @@ mod tests {
         let v = validate("haproxy", &json!({"backend_nodes": ["::1:80", "a.com:443"]}), &port(1, None)).unwrap();
         assert_eq!(v["backend_nodes"][0], "[::1]:80");
         assert_eq!(v["balance_mode"], "roundrobin");
+    }
+
+    #[test]
+    fn gost_guided_mode() {
+        let p = port(8080, None);
+        let v = validate("gost", &json!({"mode": "client", "protocol": "WSS", "type": "TCP", "remote_address": "[::1]", "remote_port": "443", "ServeNodes": ["x"]}), &p).unwrap();
+        assert_eq!(v, json!({"Retries": 0, "mode": "client", "protocol": "wss", "type": "TCP", "remote_address": "::1", "remote_port": 443}));
+        let v = validate("gost", &json!({"mode": "server", "remote_address": "a.com", "remote_port": 22}), &p).unwrap();
+        assert_eq!(v["protocol"], "tls");
+        assert!(v.get("type").is_none());
+        let v = validate("gost", &json!({"mode": "forward", "remote_address": "1.1.1.1", "remote_port": 80, "protocol": "tls"}), &p).unwrap();
+        assert!(v.get("protocol").is_none());
+        // 地址注入、未知协议、未知模式都要拒绝
+        assert!(validate("gost", &json!({"mode": "forward", "remote_address": "1.1.1.1/x", "remote_port": 80}), &p).is_err());
+        assert!(validate("gost", &json!({"mode": "client", "protocol": "http", "remote_address": "1.1.1.1", "remote_port": 80}), &p).is_err());
+        assert!(validate("gost", &json!({"mode": "evil", "remote_address": "1.1.1.1", "remote_port": 80}), &p).is_err());
+        assert!(validate("gost", &json!({"mode": "server", "remote_address": "1.1.1.1"}), &p).is_err());
     }
 
     #[test]

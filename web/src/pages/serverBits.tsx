@@ -211,7 +211,7 @@ export function RouteStrip({ p, compact }: { p: Port; compact?: boolean }) {
           <span className="flex min-w-0 items-center gap-1.5">
             {t.landing && (
               <span className="inline-flex min-w-0 items-center gap-1 text-[13px] font-[560] text-ink">
-                <IconLanding className="size-3.5 flex-none text-accent" />
+                <IconLanding className="size-3.5 flex-none text-muted" />
                 <span className="truncate">{t.landing}</span>
               </span>
             )}
@@ -347,7 +347,7 @@ export function ServerForm({
         <Field label="名称">
           <Input
             required
-            autoFocus
+            data-autofocus
             value={v.name}
             onChange={set("name")}
             placeholder="例如：香港 01"

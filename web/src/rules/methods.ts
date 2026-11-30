@@ -12,7 +12,7 @@ const fwd = () => ({ type: "ALL", remote_address: "", remote_port: "" });
 
 export const METHOD_INFO: Record<string, MethodInfo> = {
   iptables: { label: "iptables", desc: "内核转发，性能最好", defaults: fwd },
-  gost: { label: "gost", desc: "隧道与多协议代理", defaults: () => ({ Retries: 0, ServeNodes: [], ChainNodes: [] }) },
+  gost: { label: "gost", desc: "转发与加密隧道", defaults: () => ({ mode: "forward", type: "ALL", remote_address: "", remote_port: "", Retries: 0 }) },
   realm: { label: "realm", desc: "轻量转发，支持 ws", defaults: () => ({ command: "tcp", remote_address: "", remote_port: "" }) },
   brook: { label: "brook", desc: "中继与加密隧道", defaults: () => ({ command: "relay", remote_address: "", remote_port: "" }) },
   ehco: { label: "ehco", desc: "ws / wss 隧道中转", defaults: () => ({ listen_type: "raw", transport_type: "raw", remote_address: "", remote_port: "" }) },
@@ -68,6 +68,9 @@ export function ruleSummary(r: Rule, port: Port): string {
       if (String(c.command).endsWith("server")) return `${c.command} 服务端`;
       return `经 ${hp(c.server_address, c.server_port)} → ${hp(c.remote_address, c.remote_port)}`;
     case "gost": {
+      if (c.mode === "forward") return `${c.type && c.type !== "ALL" ? c.type + " " : ""}→ ${hp(c.remote_address, c.remote_port)}`;
+      if (c.mode === "client") return `${c.protocol} 隧道 ⇢ ${hp(c.remote_address, c.remote_port)}`;
+      if (c.mode === "server") return `${c.protocol} 隧道出口 → ${hp(c.remote_address, c.remote_port)}`;
       const n = (c.ServeNodes ?? [])[0] ?? "";
       return n + ((c.ChainNodes ?? []).length ? ` ⇢ ${(c.ChainNodes ?? [])[0]}` : "");
     }
@@ -124,4 +127,71 @@ export function gostTemplates(p: Port): { label: string; serve: string[]; chain:
     out.push({ label: `${proto} 隧道服务端（出口）`, ...srv(proto) });
   }
   return out;
+}
+
+/** gost 引导模式的隧道协议（与后端 GOST_PROTOCOLS 一致） */
+export const GOST_PROTOCOLS: { value: string; label: string }[] = [
+  { value: "tls", label: "tls（推荐）" },
+  { value: "mtls", label: "mtls（tls 多路复用）" },
+  { value: "wss", label: "wss（WebSocket + TLS）" },
+  { value: "mwss", label: "mwss（wss 多路复用）" },
+  { value: "ws", label: "ws（WebSocket，不加密）" },
+  { value: "mws", label: "mws（ws 多路复用，不加密）" },
+  { value: "kcp", label: "kcp（UDP，抗丢包）" },
+  { value: "quic", label: "quic（UDP）" },
+  { value: "ssh", label: "ssh" },
+];
+
+const bracketHost = (a: string) => (a.includes(":") && !a.startsWith("[") ? `[${a}]` : a);
+const unbracketHost = (a: string) => (a.startsWith("[") && a.endsWith("]") ? a.slice(1, -1) : a);
+
+/** 与后端 gost_guided_nodes 一致：按引导模式生成节点，用于预览和转为自定义 */
+export function gostGuidedNodes(c: Record<string, any>, listen: number): { serve: string[]; chain: string[] } | null {
+  if (!["forward", "client", "server"].includes(c.mode) || !c.remote_address || c.remote_port === "" || c.remote_port == null) return null;
+  const target = `${bracketHost(String(c.remote_address).trim())}:${c.remote_port}`;
+  const schemes = c.type === "TCP" ? ["tcp"] : c.type === "UDP" ? ["udp"] : ["tcp", "udp"];
+  const proto = c.protocol || "tls";
+  if (c.mode === "forward") return { serve: schemes.map((s) => `${s}://:${listen}/${target}`), chain: [] };
+  if (c.mode === "client") return { serve: schemes.map((s) => `${s}://:${listen}`), chain: [`relay+${proto}://${target}`] };
+  return { serve: [`relay+${proto}://:${listen}/${target}`], chain: [] };
+}
+
+/** 识别旧规则 / 自定义节点是否正好对应某个引导模式，能识别就转成结构化字段 */
+export function gostDetect(c: Record<string, any>, listen: number): Record<string, any> | null {
+  const serve: string[] = (c.ServeNodes ?? []).map((x: string) => String(x).trim()).filter(Boolean);
+  const chain: string[] = (c.ChainNodes ?? []).map((x: string) => String(x).trim()).filter(Boolean);
+  const protos = GOST_PROTOCOLS.map((p) => p.value).join("|");
+  const hostPort = (hp: string) => {
+    const m = hp.match(/^(\[[^\]]+\]|[^:/?#]+):(\d+)$/);
+    return m ? { remote_address: unbracketHost(m[1]), remote_port: Number(m[2]) } : null;
+  };
+  const typeOf = (schemes: string[]) => {
+    const set = [...new Set(schemes)].sort().join(",");
+    return set === "tcp,udp" && schemes.length === 2 ? "ALL" : set === "tcp" && schemes.length === 1 ? "TCP" : set === "udp" && schemes.length === 1 ? "UDP" : null;
+  };
+  if (!serve.length) return null;
+  // 直接转发：tcp://:N/目标、udp://:N/目标
+  if (!chain.length) {
+    const ms = serve.map((n) => n.match(new RegExp(`^(tcp|udp)://:${listen}/(.+)$`)));
+    if (ms.every(Boolean)) {
+      const targets = new Set(ms.map((m) => m![2]));
+      const t = targets.size === 1 ? hostPort([...targets][0]) : null;
+      const type = typeOf(ms.map((m) => m![1]));
+      if (t && type) return { mode: "forward", type, ...t };
+    }
+    // 隧道出口：relay+协议://:N/落地
+    const m = serve.length === 1 ? serve[0].match(new RegExp(`^relay[+](${protos})://:${listen}/(.+)$`)) : null;
+    const t = m ? hostPort(m[2]) : null;
+    if (m && t) return { mode: "server", protocol: m[1], ...t };
+    return null;
+  }
+  // 隧道入口：tcp://:N、udp://:N 经 relay+协议://服务端
+  if (chain.length === 1) {
+    const ms = serve.map((n) => n.match(new RegExp(`^(tcp|udp)://:${listen}$`)));
+    const cm = chain[0].match(new RegExp(`^relay[+](${protos})://(.+)$`));
+    const t = cm ? hostPort(cm[2]) : null;
+    const type = ms.every(Boolean) ? typeOf(ms.map((m) => m![1])) : null;
+    if (cm && t && type) return { mode: "client", type, protocol: cm[1], ...t };
+  }
+  return null;
 }

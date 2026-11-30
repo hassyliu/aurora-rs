@@ -20,10 +20,10 @@ export function StatStrip({ items }: { items: { k: string; v: ReactNode; sub?: R
   return (
     <div className="grid grid-cols-2 overflow-hidden rounded-box border border-line bg-surface sm:grid-cols-3 lg:grid-flow-col lg:grid-cols-none lg:auto-cols-fr">
       {items.map((it) => (
-        <div key={it.k} className="border-b border-r border-line px-4 py-3.5 last:border-r-0 lg:border-b-0">
+        <div key={it.k} className="border-b border-r border-line px-4 py-4 last:border-r-0 lg:border-b-0">
           <div className="text-[12px] text-muted">{it.k}</div>
-          <div className="mt-1 flex items-baseline gap-1.5">
-            <span className="text-[22px] font-[620] leading-tight tracking-tight">{it.v}</span>
+          <div className="mt-1.5 flex items-baseline gap-1.5">
+            <span className="text-[24px] font-[600] leading-none tracking-[-0.03em]">{it.v}</span>
             {it.sub && <span className={cls("text-[12px]", it.tone === "bad" ? "text-bad" : "text-muted")}>{it.sub}</span>}
           </div>
         </div>
@@ -69,7 +69,7 @@ export function DashboardPage() {
                   <li key={p.port_id}>
                     <Link
                       to={`/servers/${p.server_id}?port=${p.port_id}`}
-                      className="grid grid-cols-[minmax(0,1fr)_88px] items-center gap-x-4 gap-y-1 px-4 py-2 text-ink hover:bg-raised/70 hover:no-underline sm:grid-cols-[minmax(0,200px)_minmax(0,1fr)_88px]"
+                      className="grid grid-cols-[minmax(0,1fr)_88px] items-center gap-x-4 gap-y-1 px-4 py-2 text-ink transition-colors hover:bg-raised/70 sm:grid-cols-[minmax(0,200px)_minmax(0,1fr)_88px]"
                     >
                       <span className="flex min-w-0 items-baseline gap-2">
                         <span className="font-mono font-[600]">{p.external_num || p.num}</span>
@@ -78,7 +78,7 @@ export function DashboardPage() {
                         </span>
                       </span>
                       <span className="order-last col-span-2 h-1.5 overflow-hidden rounded-full bg-sunken sm:order-none sm:col-span-1">
-                        <span className="block h-full rounded-full bg-accent" style={{ width: `${(p.total / topMax) * 100}%` }} />
+                        <span className="block h-full rounded-full bg-ink" style={{ width: `${(p.total / topMax) * 100}%` }} />
                       </span>
                       <span className="text-right font-mono text-[12.5px] text-ink-2">{fmtBytes(p.total)}</span>
                     </Link>
@@ -125,7 +125,7 @@ export function DashboardPage() {
 
       <div className="mb-2.5 mt-8 flex items-baseline justify-between">
         <h2>服务器</h2>
-        <Link to="/servers" className="text-[13px]">
+        <Link to="/servers" className="text-[13px] text-muted transition-colors hover:text-ink">
           管理服务器
         </Link>
       </div>

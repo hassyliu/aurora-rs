@@ -4,6 +4,8 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)" />
     <script>
       // 只做一件事：在首屏渲染前应用手动选择的配色，避免闪烁（逻辑见 src/theme.ts）
       try {
@@ -11,7 +13,7 @@
         if (t === "light" || t === "dark") document.querySelector('meta[name="color-scheme"]').content = t;
       } catch (e) {}
     </script>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a8a7e'/%3E%3Cpath d='M8 21c3-7 13-7 16 0' stroke='%23fff' stroke-width='2.6' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='8' cy='21' r='2.4' fill='%23fff'/%3E%3Ccircle cx='24' cy='21' r='2.4' fill='%23fff'/%3E%3C/svg%3E" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23171717'/%3E%3Cpath d='M8 21c3-7 13-7 16 0' stroke='%23fff' stroke-width='2.6' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='8' cy='21' r='2.4' fill='%23fff'/%3E%3Ccircle cx='24' cy='21' r='2.4' fill='%23fff'/%3E%3C/svg%3E" />
     <title>极光面板</title>
   </head>
   <body>

@@ -104,7 +104,7 @@ export function UserPage() {
               key={s.server_id}
               flush
               title={
-                <Link to={`/servers/${s.server_id}`} className="text-ink">
+                <Link to={`/servers/${s.server_id}`} className="text-ink hover:underline hover:underline-offset-3">
                   {s.name}
                 </Link>
               }

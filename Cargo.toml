@@ -35,7 +35,8 @@ ureq = { version = "3.5.2", features = ["json"] }
 url = "2.5.9"
 
 [profile.release]
+# 多线程编译：thin LTO 并行优化，代码生成 16 线程
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = true

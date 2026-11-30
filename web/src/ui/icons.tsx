@@ -40,10 +40,10 @@ export {
 export function BrandMark({ size = 22 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden className="flex-none">
-      <rect width="32" height="32" rx="8" fill="var(--accent)" />
-      <path d="M8 21c3-7 13-7 16 0" stroke="var(--accent-ink)" strokeWidth="2.6" fill="none" strokeLinecap="round" />
-      <circle cx="8" cy="21" r="2.4" fill="var(--accent-ink)" />
-      <circle cx="24" cy="21" r="2.4" fill="var(--accent-ink)" />
+      <rect width="32" height="32" rx="8" fill="var(--primary)" />
+      <path d="M8 21c3-7 13-7 16 0" stroke="var(--primary-ink)" strokeWidth="2.6" fill="none" strokeLinecap="round" />
+      <circle cx="8" cy="21" r="2.4" fill="var(--primary-ink)" />
+      <circle cx="24" cy="21" r="2.6" fill="var(--accent)" />
     </svg>
   );
 }

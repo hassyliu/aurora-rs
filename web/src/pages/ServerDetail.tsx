@@ -57,6 +57,7 @@ import {
 import { METHOD_INFO, METHOD_ORDER, ruleStatus } from "../rules/methods";
 import { LimitsEditor, limitsSummary } from "./Limits";
 import { AddPortModal, PortDrawer } from "./PortDrawer";
+import { BatchBar } from "./PortBatch";
 import { StatStrip } from "./Dashboard";
 import {
   PortNumber,
@@ -286,6 +287,8 @@ function PortsTab({ s }: { s: Server }) {
   const [adding, setAdding] = useState(false);
   const [filter, setFilter] = useState("");
   const [status, setStatus] = useState<StatusFilter>("all");
+  const [sel, setSel] = useState<Set<number>>(() => new Set());
+  const [anchor, setAnchor] = useState<number | null>(null);
   const openId = Number(params.get("port")) || null;
   const ports = q.data ?? [];
   const open = ports.find((p) => p.id === openId) ?? null;
@@ -327,6 +330,36 @@ function PortsTab({ s }: { s: Server }) {
 
   if (q.isLoading) return <Loading />;
   if (q.error) return <ErrorBox error={q.error} />;
+
+  // 已被删除的端口自动从选择中去掉
+  const selected = ports.filter((p) => sel.has(p.id));
+  const shownSelected = list.filter((p) => sel.has(p.id)).length;
+  const allShown = list.length > 0 && shownSelected === list.length;
+  const toggleAll = () =>
+    setSel((cur) => {
+      const next = new Set(cur);
+      for (const p of list) {
+        if (allShown) next.delete(p.id);
+        else next.add(p.id);
+      }
+      return next;
+    });
+  // Shift 点击：从上次点击的端口连选到这里
+  const toggle = (id: number, shift: boolean) => {
+    const idx = list.findIndex((p) => p.id === id);
+    const from = anchor === null ? -1 : list.findIndex((p) => p.id === anchor);
+    setSel((cur) => {
+      const next = new Set(cur);
+      const on = !cur.has(id);
+      const range = shift && from >= 0 ? list.slice(Math.min(from, idx), Math.max(from, idx) + 1) : list.slice(idx, idx + 1);
+      for (const p of range) {
+        if (on) next.add(p.id);
+        else next.delete(p.id);
+      }
+      return next;
+    });
+    setAnchor(id);
+  };
 
   const count = (st: StatusFilter) => ports.filter((p) => match(p, st)).length;
 
@@ -390,12 +423,56 @@ function PortsTab({ s }: { s: Server }) {
             <p className="py-10 text-center text-muted">没有符合条件的端口。</p>
           ) : (
             <ul className="overflow-hidden rounded-box border border-line bg-surface">
+              {me.isAdmin && (
+                <li className="flex items-center gap-3 border-b border-line bg-sunken/60 px-4 py-2 text-[12.5px] text-muted">
+                  <input
+                    type="checkbox"
+                    className="size-4 cursor-pointer"
+                    aria-label="全选当前列表的端口"
+                    checked={allShown}
+                    ref={(el) => {
+                      if (el) el.indeterminate = shownSelected > 0 && !allShown;
+                    }}
+                    onChange={toggleAll}
+                  />
+                  <span>
+                    {shownSelected > 0
+                      ? `已选 ${shownSelected} / ${list.length}`
+                      : `全选${filter || status !== "all" ? "筛选出的" : ""} ${list.length} 个端口`}
+                    <span className="ml-2 hidden text-faint sm:inline">按住 Shift 可连续选择</span>
+                  </span>
+                </li>
+              )}
               {list.map((p) => (
-                <li key={p.id} className="border-b border-line last:border-0">
+                <li key={p.id} className="lazy-row flex items-stretch border-b border-line last:border-0">
+                  {me.isAdmin && (
+                    <label
+                      className={cls("flex cursor-pointer items-center pl-4 pr-1", sel.has(p.id) && "bg-raised")}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        toggle(p.id, e.shiftKey);
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        className="pointer-events-none size-4"
+                        aria-label={`选择端口 ${p.external_num || p.num}`}
+                        checked={sel.has(p.id)}
+                        readOnly
+                        onKeyDown={(e) => {
+                          if (e.key === " ") {
+                            e.preventDefault();
+                            toggle(p.id, e.shiftKey);
+                          }
+                        }}
+                      />
+                    </label>
+                  )}
                   <PortRow
                     p={p}
                     admin={me.isAdmin}
                     active={p.id === openId}
+                    selected={sel.has(p.id)}
                     onOpen={() => setOpen(p.id)}
                   />
                 </li>
@@ -403,6 +480,9 @@ function PortsTab({ s }: { s: Server }) {
             </ul>
           )}
         </>
+      )}
+      {me.isAdmin && selected.length > 0 && (
+        <BatchBar s={s} selected={selected} onClear={() => setSel(new Set())} />
       )}
       <PortDrawer
         server={s}
@@ -429,11 +509,13 @@ function PortRow({
   p,
   admin,
   active,
+  selected,
   onOpen,
 }: {
   p: Port;
   admin: boolean;
   active: boolean;
+  selected?: boolean;
   onOpen: () => void;
 }) {
   const r = p.rule;
@@ -448,7 +530,9 @@ function PortRow({
       onClick={onOpen}
       aria-label={`端口 ${p.external_num || p.num}，${st.label}`}
       className={cls(
-        "grid w-full grid-cols-[72px_minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1.5 px-4 py-3 text-left transition-colors hover:bg-raised/70 md:grid-cols-[84px_minmax(0,1fr)_minmax(0,0.55fr)_150px_20px]",
+        "grid min-w-0 flex-1 grid-cols-[72px_minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1.5 py-3 pr-4 text-left transition-colors hover:bg-raised/70 md:grid-cols-[84px_minmax(0,1fr)_minmax(0,0.5fr)_200px_20px]",
+        admin ? "pl-3" : "pl-4",
+        selected && "bg-raised",
         active && "bg-raised",
         !p.is_active && "opacity-55",
       )}
@@ -468,7 +552,7 @@ function PortRow({
       >
         {p.notes}
       </div>
-      <div className="col-start-2 row-start-2 flex min-w-0 flex-wrap items-center gap-1.5 md:col-start-auto md:row-start-auto md:flex-col md:items-end md:gap-1">
+      <div className="col-start-2 row-start-2 flex min-w-0 flex-wrap items-center gap-1.5 md:col-start-auto md:row-start-auto md:flex-nowrap md:justify-end md:gap-2">
         <span className="font-mono text-[12px] text-ink-2">
           {fmtBytes(used)}
           {quota ? (
@@ -738,7 +822,7 @@ function UsersTab({ s }: { s: Server }) {
                   <td>
                     <Link
                       to={`/users/${u.user_id}`}
-                      className="font-[560] text-ink"
+                      className="font-[560] text-ink hover:underline hover:underline-offset-3"
                     >
                       {u.email}
                     </Link>

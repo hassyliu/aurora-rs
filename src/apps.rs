@@ -244,7 +244,37 @@ pub async fn build(ctx: &BuildCtx<'_>) -> anyhow::Result<AppSpec> {
     Ok(spec)
 }
 
+/// gost 引导模式（forward / client / server）按结构化字段生成节点；自定义模式返回 None。
+/// 节点在部署时生成，这样落地地址变化同步到 remote_address 后会自动生效。
+pub fn gost_guided_nodes(cfg: &Value, listen: i64) -> Option<(Vec<String>, Vec<String>)> {
+    let mode = cfg.get("mode")?.as_str()?;
+    let addr = cfg.get("remote_address")?.as_str()?;
+    let rport = match cfg.get("remote_port")? {
+        Value::Number(n) => n.as_i64()?,
+        Value::String(s) => s.trim().parse().ok()?,
+        _ => return None,
+    };
+    let target = format!("{}:{rport}", bracket(addr));
+    let ty = cfg.get("type").and_then(|v| v.as_str()).unwrap_or("ALL");
+    let schemes: Vec<&str> = match ty {
+        "TCP" => vec!["tcp"],
+        "UDP" => vec!["udp"],
+        _ => vec!["tcp", "udp"],
+    };
+    let proto = cfg.get("protocol").and_then(|v| v.as_str()).unwrap_or("tls");
+    match mode {
+        "forward" => Some((schemes.iter().map(|s| format!("{s}://:{listen}/{target}")).collect(), vec![])),
+        "client" => Some((schemes.iter().map(|s| format!("{s}://:{listen}")).collect(), vec![format!("relay+{proto}://{target}")])),
+        "server" => Some((vec![format!("relay+{proto}://:{listen}/{target}")], vec![])),
+        _ => None,
+    }
+}
+
 pub fn gost_config(port: &Port, rule: &Rule) -> Value {
+    let retries = rule.config.get("Retries").and_then(|v| v.as_i64()).unwrap_or(0);
+    if let Some((serve, chain)) = gost_guided_nodes(&rule.config, port.num) {
+        return json!({ "Retries": retries, "ServeNodes": serve, "ChainNodes": chain });
+    }
     let serve: Vec<String> = rule
         .config
         .get("ServeNodes")
@@ -257,7 +287,7 @@ pub fn gost_config(port: &Port, rule: &Rule) -> Value {
         None => serve,
     };
     json!({
-        "Retries": rule.config.get("Retries").and_then(|v| v.as_i64()).unwrap_or(0),
+        "Retries": retries,
         "ServeNodes": serve,
         "ChainNodes": rule.config.get("ChainNodes").cloned().unwrap_or_else(|| json!([])),
     })
@@ -492,6 +522,31 @@ mod tests {
         assert_eq!(cfg["ServeNodes"][0], "tcp://:8080/1.2.3.4:443");
         assert_eq!(s.remote_ip, "1.2.3.4");
         assert_eq!(s.command, "/usr/local/bin/gost -C /usr/local/etc/aurora/8080");
+    }
+
+    #[tokio::test]
+    async fn gost_guided_modes() {
+        let nodes = |cfg: Value, p: Port| async move {
+            let s = spec("gost", cfg, p).await;
+            let cfg: Value = serde_json::from_str(s.config_file.as_deref().unwrap()).unwrap();
+            (cfg["ServeNodes"].clone(), cfg["ChainNodes"].clone(), s.remote_ip)
+        };
+        // 直接转发：外部端口映射时监听实际端口
+        let (serve, chain, ip) =
+            nodes(json!({"mode": "forward", "type": "ALL", "remote_address": "1.2.3.4", "remote_port": 443}), port(8080, Some(80))).await;
+        assert_eq!(serve, json!(["tcp://:8080/1.2.3.4:443", "udp://:8080/1.2.3.4:443"]));
+        assert_eq!(chain, json!([]));
+        assert_eq!(ip, "1.2.3.4");
+
+        let (serve, chain, ip) =
+            nodes(json!({"mode": "client", "type": "TCP", "protocol": "wss", "remote_address": "2001:db8::1", "remote_port": 9000}), port(1000, None)).await;
+        assert_eq!(serve, json!(["tcp://:1000"]));
+        assert_eq!(chain, json!(["relay+wss://[2001:db8::1]:9000"]));
+        assert_eq!(ip, "2001:db8::1");
+
+        let (serve, chain, _) = nodes(json!({"mode": "server", "protocol": "tls", "remote_address": "a.com", "remote_port": "22"}), port(9000, None)).await;
+        assert_eq!(serve, json!(["relay+tls://:9000/a.com:22"]));
+        assert_eq!(chain, json!([]));
     }
 
     #[tokio::test]

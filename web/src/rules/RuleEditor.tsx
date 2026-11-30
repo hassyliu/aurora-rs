@@ -42,8 +42,8 @@ const FORMS: Record<string, ComponentType<FormProps>> = {
 
 /** 方式分组：转发类（可选落地）放在前面 */
 const GROUPS: { title: string; methods: string[] }[] = [
-  { title: "端口转发（可选择落地）", methods: ["iptables", "realm", "socat", "tiny_port_mapper", "ehco", "brook", "wstunnel"] },
-  { title: "隧道、代理与负载均衡", methods: ["gost", "haproxy", "shadowsocks", "v2ray", "caddy"] },
+  { title: "端口转发（可选择落地）", methods: ["iptables", "gost", "realm", "socat", "tiny_port_mapper", "ehco", "brook", "wstunnel"] },
+  { title: "隧道、代理与负载均衡", methods: ["haproxy", "shadowsocks", "v2ray", "caddy"] },
   { title: "工具", methods: ["iperf", "node_exporter"] },
 ];
 
@@ -143,7 +143,7 @@ export function RuleEditor({ server, port, ports, onDone }: { server: Server; po
                       aria-pressed={m === method}
                       className={cls(
                         "flex flex-col items-start gap-0.5 rounded-box border px-3 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-45",
-                        m === method ? "border-accent bg-accent/6" : "border-line hover:border-line-strong hover:bg-raised",
+                        m === method ? "border-ink bg-raised shadow-[0_0_0_1px_var(--ink)]" : "border-line hover:border-line-strong hover:bg-raised",
                       )}
                     >
                       <span className="text-[13.5px] font-[580]">{METHOD_INFO[m].label}</span>

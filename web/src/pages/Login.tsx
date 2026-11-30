@@ -17,13 +17,20 @@ function RouteArt() {
         <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
           <circle cx="1" cy="1" r="1" fill="var(--line-strong)" />
         </pattern>
+        <radialGradient id="fade" cx="50%" cy="50%" r="60%">
+          <stop offset="0" stopColor="#fff" />
+          <stop offset="1" stopColor="#fff" stopOpacity="0" />
+        </radialGradient>
+        <mask id="fade-mask">
+          <rect width="500" height="380" fill="url(#fade)" />
+        </mask>
       </defs>
-      <rect width="500" height="380" fill="url(#dots)" opacity=".7" />
+      <rect width="500" height="380" fill="url(#dots)" mask="url(#fade-mask)" />
       <path d="M70 250 C 140 250, 170 150, 250 150 S 360 230, 430 230" fill="none" stroke="var(--line-strong)" strokeWidth="2" />
       <path d="M70 250 C 140 250, 170 150, 250 150 S 360 230, 430 230" fill="none" stroke="var(--accent)" strokeWidth="2" strokeDasharray="6 10" className="motion-safe:animate-[dash_1.4s_linear_infinite]" />
       {nodes.map((n, i) => (
         <g key={n.label}>
-          <circle cx={n.x} cy={n.y} r={i === 2 ? 11 : 8} fill="var(--surface)" stroke={i === 2 ? "var(--accent)" : "var(--ink-2)"} strokeWidth="2" />
+          <circle cx={n.x} cy={n.y} r={i === 2 ? 11 : 8} fill="var(--canvas)" stroke={i === 2 ? "var(--accent)" : "var(--ink)"} strokeWidth="2" />
           {i === 2 && <circle cx={n.x} cy={n.y} r="4" fill="var(--accent)" />}
           <text x={n.x} y={n.y + 34} textAnchor="middle" fontSize="13" fontWeight="600" fill="var(--ink)">
             {n.label}
@@ -65,20 +72,32 @@ export function Login() {
       <div className="flex flex-col px-6 py-8 sm:px-12">
         <div className="flex items-center gap-2.5">
           <BrandMark size={26} />
-          <span className="text-[16px] font-[650] tracking-tight">极光面板</span>
+          <span className="text-[15px] font-[600] tracking-[-0.01em]">极光面板</span>
         </div>
         <div className="flex flex-1 items-center">
           <form onSubmit={submit} className="mx-auto flex w-full max-w-[360px] flex-col gap-4 py-10">
             <div className="mb-2">
-              <h1 className="text-[26px]">{mode === "login" ? "登录" : "注册账号"}</h1>
-              <p className="mt-1.5 text-muted">{mode === "login" ? "使用管理员分配的邮箱和密码登录。" : "注册后需要管理员为你分配端口。"}</p>
+              <h1 className="text-[24px] tracking-[-0.03em]">{mode === "login" ? "登录极光面板" : "注册账号"}</h1>
+              <p className="mt-1.5 text-[13.5px] text-muted">{mode === "login" ? "使用管理员分配的邮箱和密码登录。" : "注册后需要管理员为你分配端口。"}</p>
             </div>
             <Field label="邮箱">
-              <Input type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} autoFocus className="h-10" />
+              <Input
+                type="email"
+                name="email"
+                autoComplete="username"
+                spellCheck={false}
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                autoFocus
+                placeholder="you@example.com"
+                className="h-10"
+              />
             </Field>
             <Field label="密码" hint={mode === "signup" ? "至少 8 位" : undefined}>
               <Input
                 type="password"
+                name="password"
                 autoComplete={mode === "login" ? "current-password" : "new-password"}
                 required
                 minLength={mode === "signup" ? 8 : undefined}
@@ -96,7 +115,7 @@ export function Login() {
                 {mode === "login" ? "还没有账号？" : "已有账号？"}
                 <button
                   type="button"
-                  className="text-accent hover:underline"
+                  className="font-[560] text-ink underline decoration-line-strong underline-offset-3 hover:decoration-current"
                   onClick={() => {
                     setErr(null);
                     setMode(mode === "login" ? "signup" : "login");
@@ -108,12 +127,17 @@ export function Login() {
             )}
           </form>
         </div>
-        {pub.data && <p className="text-[12px] text-faint">版本 {pub.data.version}</p>}
+        {pub.data && (
+          <p className="font-mono text-[11.5px] text-faint" translate="no">
+            v{pub.data.version}
+          </p>
+        )}
       </div>
       <div className="hidden flex-col justify-center gap-10 border-l border-line bg-surface px-14 lg:flex">
+        <span className="w-fit rounded-full border border-line-strong px-2.5 py-0.5 text-[12px] text-muted">单个二进制 · 内存约 10 MB</span>
         <RouteArt />
         <div className="max-w-[440px]">
-          <h2 className="text-[20px] leading-snug">每一条转发，从入口到落地都看得见。</h2>
+          <h2 className="text-[24px] leading-tight tracking-[-0.03em]">每一条转发，从入口到落地都看得见。</h2>
           <p className="mt-2.5 text-[13.5px] leading-relaxed text-muted">选择落地就能建好转发；落地换了 IP，所有转发自动跟着更新。流量、到期、限速和每台机器的负载都在这里。</p>
         </div>
       </div>

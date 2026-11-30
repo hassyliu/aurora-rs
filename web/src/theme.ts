@@ -24,6 +24,11 @@ function stored(): Scheme | null {
 function apply(v: Scheme | null) {
   const m = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
   if (m) m.content = v ?? "light dark";
+  // 浏览器地址栏颜色跟随手动选择；跟随系统时恢复按媒体查询匹配
+  document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]').forEach((t) => {
+    const own = t.media.includes("dark") ? "#0a0a0a" : "#fafafa";
+    t.content = v ? (v === "dark" ? "#0a0a0a" : "#fafafa") : own;
+  });
 }
 
 // 当前页面的手动选择（localStorage 不可用时也能生效）

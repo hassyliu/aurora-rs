@@ -1,8 +1,9 @@
+import { useEffect } from "react";
 import type { Port, Server } from "../types";
 import { Button, Field, Input, NumberInput, Segmented, Select, Switch } from "../ui";
 import { IconDice, IconPlus, IconTrash } from "../ui/icons";
 import { portNum, randomPassword } from "../util";
-import { SS_ENCRYPTIONS, gostTemplates } from "./methods";
+import { GOST_PROTOCOLS, SS_ENCRYPTIONS, gostDetect, gostGuidedNodes, gostTemplates } from "./methods";
 import { LandingTarget } from "./LandingTarget";
 
 export type Cfg = Record<string, any>;
@@ -240,10 +241,94 @@ export function HaproxyForm(p: FormProps) {
   );
 }
 
+const GOST_MODES = [
+  { value: "forward", label: "直接转发" },
+  { value: "client", label: "隧道入口" },
+  { value: "server", label: "隧道出口" },
+  { value: "custom", label: "自定义" },
+];
+
 export function GostForm(p: FormProps) {
-  const tpls = gostTemplates(p.port);
+  const listen = portNum(p.port);
+  const mode: string = p.value.mode ?? "custom";
+  // 旧规则没有 mode：能识别成引导模式就转过去，否则保持自定义节点
+  useEffect(() => {
+    if (p.value.mode) return;
+    const d = gostDetect(p.value, listen);
+    p.set(d ? { ...d, ServeNodes: undefined, ChainNodes: undefined } : { mode: "custom" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const switchMode = (m: string) => {
+    if (m === mode) return;
+    if (m === "custom") {
+      const n = gostGuidedNodes(p.value, listen);
+      p.set({ mode: "custom", landing_id: undefined, ServeNodes: n?.serve ?? p.value.ServeNodes ?? [], ChainNodes: n?.chain ?? p.value.ChainNodes ?? [] });
+      return;
+    }
+    if (mode === "custom") {
+      const d = gostDetect(p.value, listen);
+      if (d && d.mode === m) return p.set({ ...d, ServeNodes: undefined, ChainNodes: undefined });
+      return p.set({ mode: m, type: "ALL", protocol: "tls", remote_address: "", remote_port: "", ServeNodes: undefined, ChainNodes: undefined });
+    }
+    p.set({ mode: m, type: p.value.type ?? "ALL", protocol: p.value.protocol ?? "tls" });
+  };
+
+  const preview = gostGuidedNodes(p.value, listen);
+  const retries = (
+    <Field label="失败重试次数">
+      <NumberInput value={p.value.Retries ?? 0} onChange={(n) => p.set({ Retries: n })} style={{ maxWidth: 120 }} />
+    </Field>
+  );
+
   return (
     <div className="stack">
+      <Field label="模式">
+        <Segmented value={mode} onChange={switchMode} options={GOST_MODES} />
+      </Field>
+
+      {mode === "custom" ? (
+        <GostCustom {...p} />
+      ) : (
+        <>
+          {mode !== "forward" && (
+            <Field label="隧道协议" hint={mode === "client" ? "必须和出口机上的 gost「隧道出口」规则一致" : "必须和入口机上的 gost「隧道入口」规则一致"}>
+              <Select value={p.value.protocol ?? "tls"} onChange={(e) => p.set({ protocol: e.target.value })} options={GOST_PROTOCOLS} />
+            </Field>
+          )}
+          {mode !== "server" && <ForwardType {...p} />}
+          {mode === "client" ? (
+            <Target {...p} label="隧道出口" hint="出口机的 IP（或域名）和它上面 gost「隧道出口」规则的端口" />
+          ) : (
+            <Target {...p} label={mode === "server" ? "落地" : "目标"} />
+          )}
+          {mode !== "forward" && (
+            <p className="muted small">
+              {mode === "client"
+                ? "用法：入口机选「隧道入口」并填出口机地址；出口机选「隧道出口」并填落地。两边隧道协议要一致，流量在两机之间加密传输。"
+                : "用法：出口机选「隧道出口」并填落地；入口机选「隧道入口」并填本机地址和这个端口。"}
+            </p>
+          )}
+          {retries}
+          {preview && (
+            <details className="text-[12px] text-muted">
+              <summary className="cursor-pointer select-none">查看生成的 gost 节点</summary>
+              <pre className="mt-2 overflow-x-auto rounded-ctl bg-sunken px-3 py-2 font-mono text-[12px] text-ink-2">
+                {[...preview.serve.map((n) => `ServeNodes  ${n}`), ...preview.chain.map((n) => `ChainNodes  ${n}`)].join("\n")}
+              </pre>
+            </details>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function GostCustom(p: FormProps) {
+  const tpls = gostTemplates(p.port);
+  return (
+    <>
+      <p className="muted small">直接编写 gost 节点，适合 rtcp、socks5、多级转发链等引导模式覆盖不到的用法。</p>
       <Field label="套用模版" hint="选择后会覆盖下面的节点配置，再把占位文字替换成真实地址">
         <Select
           value=""
@@ -263,7 +348,7 @@ export function GostForm(p: FormProps) {
       <Field label="失败重试次数">
         <NumberInput value={p.value.Retries ?? 0} onChange={(n) => p.set({ Retries: n })} style={{ maxWidth: 120 }} />
       </Field>
-    </div>
+    </>
   );
 }
 
