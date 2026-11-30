@@ -428,15 +428,61 @@ fn node_listen_port(node: &str) -> Option<i64> {
     hostport.rsplit_once(':')?.1.parse().ok()
 }
 
-/// 本地服务（ServeNodes）只能监听分配给该规则的端口（与旧版 verify_gost_config 一致）
+/// 简单的 URL 百分号解码（gost 用 url.ParseQuery 解析查询参数，会先解码）
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 禁止会读取服务器本地文件或让服务器代为请求任意地址的节点参数
+fn check_gost_query(node: &str, rest: &str) -> R<()> {
+    let query = rest.strip_prefix('?').unwrap_or("").split('#').next().unwrap_or("");
+    for pair in query.split(['&', ';']) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let (k, v) = (percent_decode(k).trim().to_ascii_lowercase(), percent_decode(v).trim().to_ascii_lowercase());
+        if k == "probe_resist" && (v.starts_with("file:") || v.starts_with("web:")) {
+            return Err(format!("不允许使用 probe_resist 的 file / web 模式：{node}"));
+        }
+    }
+    Ok(())
+}
+
+/// 本地服务（ServeNodes）只能监听分配给该规则的端口。
+/// 只有 rtcp / rudp（在远端监听、转发回本机）可以用路径里的目标端口匹配；
+/// 其他方式一律看监听端口，否则可以借“目标端口相同”占用服务器上的任意端口。
 fn verify_gost_serve_nodes(port: &Port, nodes: &[String]) -> R<()> {
     let num = port.display_num();
     for node in nodes {
+        let parsed = split_gost_node(node);
+        if let Some(n) = &parsed {
+            check_gost_query(node, n.rest)?;
+        } else if let Some((_, q)) = node.split_once('?') {
+            check_gost_query(node, &format!("?{q}"))?;
+        }
         let listen_ok = node_listen_port(node) == Some(num);
-        let path_ok = split_gost_node(node)
-            .and_then(|n| n.path.trim_start_matches('/').rsplit_once(':').map(|(_, p)| p.to_string()))
-            .and_then(|p| p.parse::<i64>().ok())
-            == Some(num);
+        let remote_listen = parsed.as_ref().is_some_and(|n| {
+            let s = n.scheme.to_ascii_lowercase();
+            s.split('+').any(|part| part == "rtcp" || part == "rudp")
+        });
+        let path_ok = remote_listen
+            && parsed
+                .as_ref()
+                .and_then(|n| n.path.trim_start_matches('/').rsplit_once(':').map(|(_, p)| p.to_string()))
+                .and_then(|p| p.parse::<i64>().ok())
+                == Some(num);
         if !listen_ok && !path_ok {
             return Err(format!("端口不允许，ServeNode 只能使用端口 {num}：{node}"));
         }
@@ -497,6 +543,28 @@ mod tests {
         let v = validate("haproxy", &json!({"backend_nodes": ["::1:80", "a.com:443"]}), &port(1, None)).unwrap();
         assert_eq!(v["backend_nodes"][0], "[::1]:80");
         assert_eq!(v["balance_mode"], "roundrobin");
+    }
+
+    #[test]
+    fn gost_serve_node_port_and_query() {
+        let p = port(8080, None);
+        let ok = |n: &str| validate("gost", &json!({ "ServeNodes": [n] }), &p).is_ok();
+        // 普通转发：监听端口必须是分配的端口，目标端口相同不能放行
+        assert!(!ok("tcp://:22/1.2.3.4:8080"));
+        assert!(!ok("udp://:53/1.2.3.4:8080"));
+        assert!(ok("tcp://:8080/1.2.3.4:22"));
+        // rtcp / rudp 在远端监听，转发回本机分配的端口
+        assert!(ok("rtcp://:2222/127.0.0.1:8080"));
+        assert!(ok("rudp://:2222/127.0.0.1:8080"));
+        assert!(!ok("rtcp://:2222/127.0.0.1:22"));
+        // 读本地文件 / 代为请求的探测防御参数
+        assert!(!ok("http+tls://:8080?probe_resist=file:/etc/shadow"));
+        assert!(!ok("http+tls://:8080?probe_resist=File%3A/etc/shadow"));
+        assert!(!ok("http+tls://:8080?x=1&probe_resist=web:example.com"));
+        assert!(!ok(":8080?probe_resist=file:/etc/shadow"));
+        assert!(ok("http+tls://:8080?probe_resist=code:404"));
+        assert!(ok("http+tls://:8080?probe_resist=%E4%B8%AD%"));
+        assert!(percent_decode("a%中b") == "a%中b");
     }
 
     #[test]

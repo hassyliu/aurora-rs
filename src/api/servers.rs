@@ -201,18 +201,19 @@ pub async fn update(State(st): State<AppState>, AdminUser(u): AdminUser, Path(id
             return Err(AppError::bad_request("SSH 端口无效"));
         }
     }
-    let reset_key = b.reset_host_key || b.ssh_host.is_some() || b.ssh_port.is_some();
-    let reconnect = b.reset_host_key
-        || b.ssh_host.is_some()
-        || b.ssh_port.is_some()
-        || b.ssh_user.is_some()
-        || b.ssh_password.is_some()
-        || b.sudo_password.is_some()
-        || b.ssh_key.is_some()
-        || b.is_active == Some(true);
-    st.db
+    let creds_changed = b.ssh_user.is_some() || b.ssh_password.is_some() || b.sudo_password.is_some() || b.ssh_key.is_some() || b.is_active == Some(true);
+    let (reset_key, target_changed) = st
+        .db
         .call(move |c| {
-            server_for(c, &u, id)?;
+            let cur = server_for(c, &u, id)?;
+            // 前端每次都会带上 SSH 地址和端口，所以按“值是否真的变了”判断
+            let host_changed = b.ssh_host.as_deref().map(str::trim).is_some_and(|h| h != cur.ssh_host);
+            let port_changed = b.ssh_port.is_some_and(|p| p != cur.ssh_port);
+            // 改连接目标只允许超级管理员：否则运维可以把 SSH 地址指向自己的机器，
+            // 面板会带着已保存的 SSH 密码 / sudo 密码去连接
+            if !u.is_superuser && (host_changed || port_changed || b.reset_host_key) {
+                return Err(AppError::forbidden("只有超级管理员可以修改 SSH 地址、端口或重置主机密钥").into());
+            }
             let tx = c.transaction()?;
             for (col, val) in [("name", b.name), ("address", b.address), ("ssh_host", b.ssh_host), ("ssh_user", b.ssh_user)] {
                 if let Some(v) = val {
@@ -235,15 +236,17 @@ pub async fn update(State(st): State<AppState>, AdminUser(u): AdminUser, Path(id
                 tx.execute("UPDATE servers SET is_active = ?1 WHERE id = ?2", params![a, id])?;
             }
             tx.commit()?;
+            // 只有连接目标真的变了（或明确要求重置）才清除已记录的主机密钥，否则 TOFU 形同虚设
+            let reset_key = b.reset_host_key || host_changed || port_changed;
             if reset_key {
                 db::patch_server_config(c, id, |cfg| {
                     cfg.remove("host_key");
                 })?;
             }
-            Ok(())
+            Ok((reset_key, host_changed || port_changed))
         })
         .await?;
-    if reconnect {
+    if reset_key || target_changed || creds_changed {
         st.ssh.invalidate(id).await;
         st.worker.submit(id, Job::Connect);
     }
