@@ -1,7 +1,9 @@
 // 图标统一来自 lucide；保留旧名称，规则表单无需改动
 export {
+  ArrowDown as IconArrowDown,
   ArrowLeft as IconArrowLeft,
   ArrowRight as IconArrowRight,
+  ArrowUp as IconArrowUp,
   Check as IconCheck,
   ChevronDown as IconChevronDown,
   ChevronRight as IconChevronRight,

@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::db::{Port, Rule, Server};
+use crate::db::{Port, Rule};
 use crate::dns::{bracket, is_ip, is_ipv6, resolve};
 use crate::validate::split_gost_node;
 
@@ -19,8 +19,6 @@ pub struct AppSpec {
     pub traffic_meter: bool,
     /// iptables monitor 使用的远端 IP（仅用于注释）
     pub remote_ip: String,
-    /// caddy 使用单独的 service 模板并支持 reload
-    pub is_caddy: bool,
     /// 需要写回规则配置的字段（如解析出的 remote_ip）
     pub rule_updates: Vec<(String, Value)>,
 }
@@ -33,19 +31,8 @@ impl AppSpec {
             config_file: None,
             traffic_meter: true,
             remote_ip: "ANYWHERE".into(),
-            is_caddy: false,
             rule_updates: vec![],
         }
-    }
-}
-
-/// systemd ExecStart 参数转义：含特殊字符时加双引号，并转义 `$` `%`
-pub fn sd_arg(s: &str) -> String {
-    let escaped = s.replace('%', "%%").replace('$', "$$");
-    if escaped.is_empty() || escaped.chars().any(|c| c.is_whitespace() || "\"'\\;".contains(c)) {
-        format!("\"{}\"", escaped.replace('\\', "\\\\").replace('"', "\\\""))
-    } else {
-        escaped
     }
 }
 
@@ -54,11 +41,8 @@ pub fn config_path(port_num: i64) -> String {
 }
 
 pub struct BuildCtx<'a> {
-    pub server: &'a Server,
     pub port: &'a Port,
     pub rule: &'a Rule,
-    /// 同服务器上所有端口及规则（caddy 生成配置需要）
-    pub server_rules: &'a [(Port, Rule)],
     pub custom_dns: Option<&'a str>,
 }
 
@@ -70,63 +54,6 @@ pub async fn build(ctx: &BuildCtx<'_>) -> anyhow::Result<AppSpec> {
     let i = |k: &str| rule.cfg_i64(k).unwrap_or(0);
 
     let spec = match rule.method.as_str() {
-        "brook" => {
-            let command = s("command");
-            let mut spec_updates = vec![];
-            let mut remote_ip = String::new();
-            if command.ends_with("relay") || command.ends_with("client") {
-                let ip = resolve(&s("remote_address"), ctx.custom_dns)
-                    .await
-                    .ok_or_else(|| anyhow::anyhow!("无法解析目标地址 {}", s("remote_address")))?;
-                spec_updates.push(("remote_ip".to_string(), json!(ip)));
-                remote_ip = bracket(&ip);
-            }
-            let args = if command == "relay" {
-                format!("relay -f :{num} -t {remote_ip}:{}", i("remote_port"))
-            } else if command.ends_with("server") {
-                format!("{command} -l :{num} -p {}", sd_arg(&s("password")))
-            } else {
-                format!(
-                    "relayoverbrook -f :{num} -t {remote_ip}:{} -p {} -s {}{}:{}",
-                    i("remote_port"),
-                    sd_arg(&s("password")),
-                    if command == "wsclient" { "ws://" } else { "" },
-                    bracket(&s("server_address")),
-                    i("server_port")
-                )
-            };
-            let mut spec = AppSpec::new("brook", format!("/usr/local/bin/brook {args}"));
-            spec.rule_updates = spec_updates;
-            spec
-        }
-        "caddy" => {
-            let mut spec = AppSpec::new(
-                "caddy",
-                format!("/usr/local/bin/caddy run --adapter caddyfile --config {}", config_path(num)),
-            );
-            spec.config_file = Some(caddy_config(ctx));
-            spec.traffic_meter = false;
-            spec.is_caddy = true;
-            spec
-        }
-        "ehco" => {
-            let tt = rule.cfg_str("transport_type").unwrap_or_else(|| "raw".into());
-            let prefix = if tt.ends_with("wss") {
-                "wss://"
-            } else if tt != "raw" {
-                "ws://"
-            } else {
-                ""
-            };
-            let remote = format!("{prefix}{}:{}", bracket(&s("remote_address")), i("remote_port"));
-            AppSpec::new(
-                "ehco",
-                format!(
-                    "/usr/local/bin/ehco -l :{num} --lt {} -r {remote} -ur {remote} --tt {tt}",
-                    rule.cfg_str("listen_type").unwrap_or_else(|| "raw".into())
-                ),
-            )
-        }
         "gost" => {
             let cfg = gost_config(port, rule);
             let mut spec = AppSpec::new("gost", format!("/usr/local/bin/gost -C {}", config_path(num)));
@@ -140,10 +67,6 @@ pub async fn build(ctx: &BuildCtx<'_>) -> anyhow::Result<AppSpec> {
             spec
         }
         "iperf" => AppSpec::new("iperf", format!("/usr/bin/iperf3 -s -p {num}")),
-        "node_exporter" => AppSpec::new(
-            "node_exporter",
-            format!("/usr/local/bin/node_exporter --web.listen-address=:{num} --collector.iptables"),
-        ),
         "realm" => {
             let arg = match s("command").as_str() {
                 "ws-in" => "-b 'ws;host=abc;path=/'",
@@ -161,23 +84,18 @@ pub async fn build(ctx: &BuildCtx<'_>) -> anyhow::Result<AppSpec> {
                 ),
             )
         }
+        // shadowsocks-rust：参数写进配置文件，密码不出现在命令行（ps 看不到，也不用转义）
         "shadowsocks" => {
-            let enc = s("encryption");
             let udp = rule.config.get("udp").and_then(|v| v.as_bool()).unwrap_or(false);
-            let cmd = if matches!(enc.as_str(), "AEAD_AES_128_GCM" | "AEAD_AES_256_GCM" | "AEAD_CHACHA20_POLY1305") {
-                format!(
-                    "/usr/local/bin/shadowsocks_go2 -s 0.0.0.0:{num} -cipher {enc} -password {}{}",
-                    sd_arg(&s("password")),
-                    if udp { " -udp" } else { "" }
-                )
-            } else {
-                format!(
-                    "/usr/local/bin/shadowsocks_go -p {num} -m {enc} -k {}{}",
-                    sd_arg(&s("password")),
-                    if udp { " -u" } else { "" }
-                )
-            };
-            AppSpec::new("shadowsocks", cmd)
+            let mut spec = AppSpec::new("shadowsocks_rust", format!("/usr/local/bin/ssserver -c {}", config_path(num)));
+            spec.config_file = Some(serde_json::to_string_pretty(&json!({
+                "server": "0.0.0.0",
+                "server_port": num,
+                "password": s("password"),
+                "method": crate::validate::ss_cipher(&s("encryption")),
+                "mode": if udp { "tcp_and_udp" } else { "tcp_only" },
+            }))?);
+            spec
         }
         "socat" => {
             let remote = format!("{}:{}", bracket(&s("remote_address")), i("remote_port"));
@@ -191,53 +109,11 @@ pub async fn build(ctx: &BuildCtx<'_>) -> anyhow::Result<AppSpec> {
             }
             AppSpec::new("socat", format!("/bin/sh -c \"{}\"", parts.join(" & ")))
         }
-        "tiny_port_mapper" => {
-            let ip = resolve(&s("remote_address"), ctx.custom_dns)
-                .await
-                .ok_or_else(|| anyhow::anyhow!("无法解析目标地址 {}", s("remote_address")))?;
-            let t = rule.cfg_str("type").unwrap_or_else(|| "ALL".into());
-            let mut spec = AppSpec::new(
-                "tiny_port_mapper",
-                format!(
-                    "/usr/local/bin/tiny_port_mapper --log-level 3 --disable-color -l [::]:{num} -r {}:{} {}{}",
-                    bracket(&ip),
-                    i("remote_port"),
-                    if t == "ALL" || t == "TCP" { "-t " } else { "" },
-                    if t == "ALL" || t == "UDP" { "-u " } else { "" },
-                )
-                .trim_end()
-                .to_string(),
-            );
-            spec.rule_updates.push(("remote_ip".into(), json!(ip)));
-            spec
-        }
+        // 只保留 Xray 内核（方式标识沿用 v2ray，兼容已有数据）
         "v2ray" => {
-            let core = rule.cfg_str("core").filter(|c| c == "xray").unwrap_or_else(|| "v2ray".into());
-            let mut spec = AppSpec::new(
-                "v2ray",
-                format!(
-                    "/usr/local/bin/{core}{} -config {}",
-                    if core == "xray" { " -format=json" } else { "" },
-                    config_path(num)
-                ),
-            );
+            let mut spec = AppSpec::new("xray", format!("/usr/local/bin/xray -format=json -config {}", config_path(num)));
             spec.config_file = Some(serde_json::to_string_pretty(&v2ray_config(port, rule))?);
             spec
-        }
-        "wstunnel" => {
-            let proto = s("protocol");
-            let cmd = if s("client_type") == "client" {
-                format!(
-                    "/usr/local/bin/wstunnel {}-L 0.0.0.0:{num}:127.0.0.1:{} {proto}://{}:{}",
-                    if s("forward_type") == "UDP" { "-u " } else { "" },
-                    i("proxy_port"),
-                    s("remote_address"),
-                    i("remote_port")
-                )
-            } else {
-                format!("/usr/local/bin/wstunnel --server {proto}://0.0.0.0:{num} -r 127.0.0.1:{}", i("proxy_port"))
-            };
-            AppSpec::new("wstunnel", cmd)
         }
         other => anyhow::bail!("不支持的端口功能：{other}"),
     };
@@ -360,89 +236,36 @@ pub fn haproxy_config(port: &Port, rule: &Rule) -> String {
     s
 }
 
+/// Xray 配置：一个入站（监听本端口）+ 多个出站 + 路由；兼容旧版的单个 outbound 与 clients 写法
 pub fn v2ray_config(port: &Port, rule: &Rule) -> Value {
     let mut inbound = rule.config.get("inbound").cloned().unwrap_or_else(|| json!({}));
     if let Value::Object(m) = &mut inbound {
         m.insert("port".into(), json!(port.num));
+        if !m.contains_key("tag") {
+            m.insert("tag".into(), json!("in"));
+        }
+        if let Some(Value::Object(s)) = m.get_mut("settings") {
+            if !s.contains_key("users") {
+                if let Some(c) = s.remove("clients") {
+                    s.insert("users".into(), c);
+                }
+            }
+        }
     }
-    json!({
-        "inbounds": [inbound],
-        "outbounds": [rule.config.get("outbound").cloned().unwrap_or_else(|| json!({}))],
-        "routing": rule.config.get("routing").cloned().unwrap_or_else(|| json!({})),
-        "dns": rule.config.get("dns").cloned().unwrap_or_else(|| json!({})),
+    let outbounds = match rule.config.get("outbounds") {
+        Some(Value::Array(a)) => Value::Array(a.clone()),
+        _ => json!([rule.config.get("outbound").cloned().unwrap_or_else(|| json!({"protocol": "freedom", "tag": "direct"}))]),
+    };
+    let mut cfg = json!({
         "log": {"loglevel": "warning"},
-    })
-}
-
-const CADDY_PADDING: &str = "
-  tls {
-    protocols tls1.2 tls1.3
-    ciphers TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
-    curves x25519
-    alpn h2 http/1.1
-  }
-  header {
-    Strict-Transport-Security max-age=31536000;
-  }
-";
-
-/// caddy 作为 v2ray 的 TLS 反向代理：收集所有 reverse_proxy 指向本端口的 v2ray 规则
-pub fn caddy_config(ctx: &BuildCtx<'_>) -> String {
-    use std::collections::BTreeMap;
-    let mut hosts: BTreeMap<String, BTreeMap<i64, (String, String)>> = BTreeMap::new();
-    if let Some(domains) = ctx.server.config.get("domains").and_then(|v| v.as_object()) {
-        for (domain, ports) in domains {
-            let entry = hosts.entry(domain.clone()).or_default();
-            if let Some(ports) = ports.as_object() {
-                for (p, setting) in ports {
-                    if let Ok(p) = p.parse::<i64>() {
-                        entry.insert(
-                            p,
-                            (
-                                setting.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                setting.get("protocol").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            ),
-                        );
-                    }
-                }
-            }
-        }
+        "inbounds": [inbound],
+        "outbounds": outbounds,
+        "routing": rule.config.get("routing").cloned().unwrap_or_else(|| json!({})),
+    });
+    if let Some(d) = rule.config.get("dns").filter(|v| v.is_object()) {
+        cfg["dns"] = d.clone();
     }
-    for (p, r) in ctx.server_rules {
-        if r.cfg_i64("reverse_proxy") == Some(ctx.port.id) {
-            if let Some(tls) = r.config.get("tls_settings") {
-                if let Some(domain) = tls.get("domain").and_then(|v| v.as_str()).filter(|d| !d.is_empty()) {
-                    hosts.entry(domain.to_string()).or_default().insert(
-                        p.num,
-                        (
-                            tls.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            tls.get("protocol").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        ),
-                    );
-                }
-            }
-        }
-    }
-    let mut config = String::from("localhost {\n  respond \"Hola, Aurora Admin Panel!\"\n}\n");
-    for (domain, ports) in hosts {
-        config.push_str(&format!("{domain} {{{CADDY_PADDING}"));
-        for (p, (path, protocol)) in ports {
-            if !path.starts_with('/') {
-                continue;
-            }
-            match protocol.as_str() {
-                "ws" => config.push_str(&format!(
-                    "  @{p} {{\n    path {path}\n    header Connection *Upgrade*\n    header Upgrade websocket\n  }}\n  reverse_proxy @{p} localhost:{p} {{\n      transport http {{\n        keepalive off\n      }}\n  }}\n"
-                )),
-                "h2" => config.push_str(&format!(
-                    "  reverse_proxy {path} localhost:{p} {{\n    transport http {{\n      keepalive off\n      versions h2c\n    }}\n  }}\n"
-                )),
-                _ => {}
-            }
-        }
-        config.push_str("}\n");
-    }
-    config
+    cfg
 }
 
 /// iptables 转发参数（与旧版 iptables_runner 一致，并对 IPv6 目标传 -v=6）
@@ -467,36 +290,15 @@ mod tests {
         Rule { id: 1, port_id: 3, method: method.into(), config, status: "pending".into(), is_active: true, log: None, updated_at: 0 }
     }
 
-    fn server() -> Server {
-        Server {
-            id: 1,
-            name: "s".into(),
-            address: "1.1.1.1".into(),
-            ssh_host: "1.1.1.1".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            ssh_password: None,
-            sudo_password: None,
-            ssh_key: None,
-            config: json!({}),
-            is_active: true,
-            created_at: 0,
-        }
-    }
-
     async fn spec(method: &str, cfg: Value, p: Port) -> AppSpec {
-        let s = server();
         let r = rule(method, cfg);
-        build(&BuildCtx { server: &s, port: &p, rule: &r, server_rules: &[], custom_dns: None }).await.unwrap()
+        build(&BuildCtx { port: &p, rule: &r, custom_dns: None }).await.unwrap()
     }
 
     #[tokio::test]
     async fn commands_match_old_version() {
         let s = spec("realm", json!({"command": "tcp", "remote_address": "2001:db8::1", "remote_port": 443}), port(8080, None)).await;
         assert_eq!(s.command, "/usr/local/bin/realm -l [::]:8080 -u -r [2001:db8::1]:443  --tcp-timeout 0 --udp-timeout 120");
-
-        let s = spec("ehco", json!({"listen_type": "raw", "transport_type": "mwss", "remote_address": "a.com", "remote_port": 9}), port(1000, None)).await;
-        assert_eq!(s.command, "/usr/local/bin/ehco -l :1000 --lt raw -r wss://a.com:9 -ur wss://a.com:9 --tt mwss");
 
         let s = spec("socat", json!({"type": "ALL", "remote_address": "1.2.3.4", "remote_port": 80}), port(81, None)).await;
         assert_eq!(
@@ -505,14 +307,10 @@ mod tests {
         );
 
         let s = spec("shadowsocks", json!({"encryption": "AEAD_AES_256_GCM", "password": "p w$%", "udp": true}), port(500, None)).await;
-        assert_eq!(s.command, "/usr/local/bin/shadowsocks_go2 -s 0.0.0.0:500 -cipher AEAD_AES_256_GCM -password \"p w$$%%\" -udp");
-
-        let s = spec("wstunnel", json!({"client_type": "server", "protocol": "wss", "proxy_port": 22, "forward_type": "TCP"}), port(443, None)).await;
-        assert_eq!(s.command, "/usr/local/bin/wstunnel --server wss://0.0.0.0:443 -r 127.0.0.1:22");
-
-        let s = spec("brook", json!({"command": "relay", "remote_address": "1.2.3.4", "remote_port": 80}), port(81, None)).await;
-        assert_eq!(s.command, "/usr/local/bin/brook relay -f :81 -t 1.2.3.4:80");
-        assert_eq!(s.rule_updates[0].1, json!("1.2.3.4"));
+        assert_eq!(s.command, "/usr/local/bin/ssserver -c /usr/local/etc/aurora/500");
+        assert_eq!(s.tool, "shadowsocks_rust");
+        let cfg: Value = serde_json::from_str(s.config_file.as_deref().unwrap()).unwrap();
+        assert_eq!(cfg, json!({"server": "0.0.0.0", "server_port": 500, "password": "p w$%", "method": "aes-256-gcm", "mode": "tcp_and_udp"}));
     }
 
     #[tokio::test]
@@ -551,23 +349,35 @@ mod tests {
 
     #[tokio::test]
     async fn v2ray_sets_inbound_port() {
-        let s = spec("v2ray", json!({"inbound": {"protocol": "vmess"}, "outbound": {"protocol": "freedom"}, "core": "xray"}), port(1234, None)).await;
+        // 旧数据里 core = v2ray 也按 xray 部署
+        let s = spec("v2ray", json!({"inbound": {"protocol": "vmess"}, "outbound": {"protocol": "freedom"}, "core": "v2ray"}), port(1234, None)).await;
         let cfg: Value = serde_json::from_str(s.config_file.as_deref().unwrap()).unwrap();
         assert_eq!(cfg["inbounds"][0]["port"], 1234);
         assert_eq!(s.command, "/usr/local/bin/xray -format=json -config /usr/local/etc/aurora/1234");
+        assert_eq!(s.tool, "xray");
+        assert_eq!(cfg["outbounds"], json!([{"protocol": "freedom"}]));
+
+        // 新结构：多个出站 + 路由，clients 自动换成 users
+        let s = spec(
+            "v2ray",
+            json!({
+                "inbound": {"protocol": "vless", "tag": "in", "settings": {"clients": [{"id": "x"}], "decryption": "none"}},
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}],
+                "routing": {"rules": [{"ip": ["geoip:private"], "outboundTag": "block"}]},
+            }),
+            port(443, None),
+        )
+        .await;
+        let cfg: Value = serde_json::from_str(s.config_file.as_deref().unwrap()).unwrap();
+        assert_eq!(cfg["inbounds"][0]["settings"]["users"][0]["id"], "x");
+        assert!(cfg["inbounds"][0]["settings"].get("clients").is_none());
+        assert_eq!(cfg["outbounds"][1]["tag"], "block");
+        assert_eq!(cfg["routing"]["rules"][0]["outboundTag"], "block");
     }
 
     #[test]
     fn iptables_args() {
         assert_eq!(iptables_forward_args(80, "ALL", "1.2.3.4", 8080), vec!["-t=ALL", "forward", "80", "1.2.3.4", "8080"]);
         assert_eq!(iptables_forward_args(80, "TCP", "::1", 1), vec!["-t=TCP", "-v=6", "forward", "80", "::1", "1"]);
-    }
-
-    #[test]
-    fn systemd_quoting() {
-        assert_eq!(sd_arg("abc"), "abc");
-        assert_eq!(sd_arg("a b"), "\"a b\"");
-        assert_eq!(sd_arg("a\"b"), "\"a\\\"b\"");
-        assert_eq!(sd_arg("$x"), "$$x");
     }
 }

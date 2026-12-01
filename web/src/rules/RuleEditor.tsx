@@ -5,50 +5,30 @@ import type { Port, Server } from "../types";
 import { Badge, Button, useConfirm } from "../ui";
 import { IconArrowLeft, IconTrash } from "../ui/icons";
 import { cls, fmtAgo, portNum } from "../util";
-import {
-  BrookForm,
-  CaddyForm,
-  EhcoForm,
-  GostForm,
-  HaproxyForm,
-  IperfForm,
-  NodeExporterForm,
-  RealmForm,
-  ShadowsocksForm,
-  SimpleForward,
-  WstunnelForm,
-  type Cfg,
-  type FormProps,
-} from "./forms";
+import { GostForm, HaproxyForm, IperfForm, RealmForm, ShadowsocksForm, SimpleForward, type Cfg, type FormProps } from "./forms";
 import { METHOD_INFO, ruleStatus } from "./methods";
-import { V2rayForm, defaultV2ray } from "./V2rayForm";
+import { XrayForm, defaultXray } from "./XrayForm";
 
 const FORMS: Record<string, ComponentType<FormProps>> = {
   iptables: SimpleForward,
   socat: SimpleForward,
-  tiny_port_mapper: SimpleForward,
   realm: RealmForm,
-  ehco: EhcoForm,
-  brook: BrookForm,
-  wstunnel: WstunnelForm,
   shadowsocks: ShadowsocksForm,
   haproxy: HaproxyForm,
   gost: GostForm,
   iperf: IperfForm,
-  caddy: CaddyForm,
-  node_exporter: NodeExporterForm,
-  v2ray: V2rayForm,
+  v2ray: XrayForm,
 };
 
 /** 方式分组：转发类（可选落地）放在前面 */
 const GROUPS: { title: string; methods: string[] }[] = [
-  { title: "端口转发（可选择落地）", methods: ["iptables", "gost", "realm", "socat", "tiny_port_mapper", "ehco", "brook", "wstunnel"] },
-  { title: "隧道、代理与负载均衡", methods: ["haproxy", "shadowsocks", "v2ray", "caddy"] },
-  { title: "工具", methods: ["iperf", "node_exporter"] },
+  { title: "端口转发（可选择落地）", methods: ["iptables", "gost", "realm", "socat"] },
+  { title: "隧道、代理与负载均衡", methods: ["haproxy", "shadowsocks", "v2ray"] },
+  { title: "工具", methods: ["iperf"] },
 ];
 
 function defaults(method: string, port: Port): Cfg {
-  return method === "v2ray" ? defaultV2ray() : METHOD_INFO[method]?.defaults(port) ?? {};
+  return method === "v2ray" ? defaultXray() : METHOD_INFO[method]?.defaults(port) ?? {};
 }
 
 /** 去掉后端写入的运行时字段，只保留用户配置 */
@@ -87,7 +67,6 @@ export function RuleEditor({ server, port, ports, onDone }: { server: Server; po
 
   const disabledReason = (m: string): string | null => {
     if (server.config?.[`${m}_disabled`]) return "管理员已禁用";
-    if (m === "caddy" && portNum(port) !== 443) return "只能用于 443 端口";
     return null;
   };
 

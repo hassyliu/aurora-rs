@@ -7,40 +7,180 @@ use crate::dns::{bracket, is_ip, is_ipv6, unbracket};
 
 pub const METHODS: &[&str] = &[
     "iptables",
-    "brook",
-    "caddy",
-    "ehco",
     "gost",
     "socat",
     "realm",
     "v2ray",
     "iperf",
     "haproxy",
-    "wstunnel",
     "shadowsocks",
-    "tiny_port_mapper",
-    "node_exporter",
 ];
 
+/// shadowsocks-rust 1.25.0 发布版（features = full）支持的加密方式。
+/// 2022 系列不含 chacha8（属于 aead-cipher-2022-extra，发布版没有编进去）；流加密已弃用、不安全，只为兼容旧客户端保留。
 pub const SS_ENCRYPTIONS: &[&str] = &[
-    "AEAD_AES_128_GCM",
-    "AEAD_AES_256_GCM",
-    "AEAD_CHACHA20_POLY1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+    "aes-128-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
     "aes-128-cfb",
     "aes-192-cfb",
     "aes-256-cfb",
     "aes-128-ctr",
     "aes-192-ctr",
     "aes-256-ctr",
-    "des-cfb",
-    "bf-cfb",
-    "cast5-cfb",
-    "rc4-md5",
-    "rc4-md5-6",
-    "chacha20",
+    "camellia-128-cfb",
+    "camellia-192-cfb",
+    "camellia-256-cfb",
     "chacha20-ietf",
-    "salsa20",
+    "rc4-md5",
 ];
+
+/// 旧版（go-shadowsocks2）的加密名换成 shadowsocks-rust 的写法
+pub fn ss_cipher(name: &str) -> &str {
+    match name {
+        "AEAD_AES_128_GCM" => "aes-128-gcm",
+        "AEAD_AES_256_GCM" => "aes-256-gcm",
+        "AEAD_CHACHA20_POLY1305" => "chacha20-ietf-poly1305",
+        other => other,
+    }
+}
+
+/// SS2022 的密码必须是“密钥长度字节数”的 Base64（与 ssservice genkey 一致）
+pub fn ss2022_key_len(method: &str) -> Option<usize> {
+    match method {
+        "2022-blake3-aes-128-gcm" => Some(16),
+        "2022-blake3-aes-256-gcm" | "2022-blake3-chacha20-poly1305" => Some(32),
+        _ => None,
+    }
+}
+
+fn check_ss2022_key(method: &str, key: &str, len: usize) -> R<()> {
+    use base64::Engine;
+    match base64::engine::general_purpose::STANDARD.decode(key) {
+        Ok(b) if b.len() == len => Ok(()),
+        _ => Err(format!("{method} 的密码必须是 {len} 字节密钥的 Base64（可点“生成”，等同 ssservice genkey -m \"{method}\"）")),
+    }
+}
+
+/// Xray（v26.11.9）面板允许的入站 / 出站协议与传输方式
+const XRAY_INBOUNDS: &[&str] = &["vless", "vmess", "trojan", "shadowsocks", "socks", "http", "tunnel", "dokodemo-door"];
+const XRAY_OUTBOUNDS: &[&str] = &["freedom", "blackhole", "vless", "vmess", "trojan", "shadowsocks", "socks", "http"];
+const XRAY_TRANSPORTS: &[&str] = &["raw", "tcp", "xhttp", "splithttp", "websocket", "ws", "grpc", "httpupgrade", "mkcp", "kcp"];
+
+fn is_xray_tag(t: &str) -> bool {
+    !t.is_empty() && t.len() <= 32 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// streamSettings：新版 Xray 已移除 http/h2、quic、domainsocket，提前拦下，免得部署后才失败
+fn check_xray_stream(v: Option<&Value>, label: &str) -> R<()> {
+    let Some(st) = v.and_then(|v| v.as_object()) else { return Ok(()) };
+    for k in ["method", "network"] {
+        if let Some(m) = st.get(k).and_then(|v| v.as_str()) {
+            if matches!(m, "http" | "h2" | "h3" | "quic" | "domainsocket") {
+                return Err(format!("{label}：新版 Xray 已移除 {m} 传输，请改用 XHTTP"));
+            }
+            if !XRAY_TRANSPORTS.contains(&m) {
+                return Err(format!("{label}：不支持的传输方式 {m}"));
+            }
+        }
+    }
+    if let Some(sec) = st.get("security").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        one_of(sec, &["none", "tls", "reality"], &format!("{label}的安全层"))?;
+    }
+    Ok(())
+}
+
+fn validate_xray(c: &Map<String, Value>) -> R<Value> {
+    let mut inbound = c.get("inbound").and_then(|v| v.as_object()).cloned().ok_or("请配置入站")?;
+    let proto = inbound.get("protocol").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if !XRAY_INBOUNDS.contains(&proto.as_str()) {
+        return Err(format!("不支持的入站协议：{proto}"));
+    }
+    check_xray_stream(inbound.get("streamSettings"), "入站")?;
+    // 端口由面板决定，部署时写入本端口
+    inbound.remove("port");
+    inbound.insert("tag".into(), json!("in"));
+
+    // 出站：兼容旧版的单个 outbound
+    let outs: Vec<Value> = match c.get("outbounds") {
+        Some(Value::Array(a)) => a.clone(),
+        _ => match c.get("outbound").filter(|v| v.is_object()) {
+            Some(o) => {
+                let mut o = o.clone();
+                if o.get("tag").and_then(|t| t.as_str()).is_none_or(str::is_empty) {
+                    o["tag"] = json!("direct");
+                }
+                vec![o]
+            }
+            None => return Err("请至少配置一个出站".into()),
+        },
+    };
+    if outs.is_empty() || outs.len() > 32 {
+        return Err("出站数量需要在 1–32 个之间".into());
+    }
+    let mut tags: Vec<String> = vec![];
+    for (i, o) in outs.iter().enumerate() {
+        let n = i + 1;
+        let obj = o.as_object().ok_or(format!("第 {n} 个出站格式不对"))?;
+        let p = obj.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+        if !XRAY_OUTBOUNDS.contains(&p) {
+            return Err(format!("第 {n} 个出站：不支持的协议 {p}"));
+        }
+        let tag = obj.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+        if !is_xray_tag(tag) {
+            return Err(format!("第 {n} 个出站的标识只能用字母、数字、- 和 _（1–32 位）"));
+        }
+        if tag == "in" || tags.iter().any(|t| t == tag) {
+            return Err(format!("出站标识 {tag} 重复"));
+        }
+        if !matches!(p, "freedom" | "blackhole") {
+            let s = obj.get("settings").and_then(|v| v.as_object());
+            let addr = s.and_then(|s| s.get("address")).and_then(|v| v.as_str()).unwrap_or("");
+            let port = s.and_then(|s| s.get("port")).and_then(|v| v.as_i64()).unwrap_or(0);
+            if addr.is_empty() || !(1..=65535).contains(&port) {
+                return Err(format!("第 {n} 个出站（{tag}）需要填写服务器地址和端口"));
+            }
+            check_host(addr, "出站服务器地址")?;
+        }
+        check_xray_stream(obj.get("streamSettings"), &format!("第 {n} 个出站"))?;
+        tags.push(tag.to_string());
+    }
+
+    // 路由：规则只能指向已有的出站
+    let mut routing = Map::new();
+    let r = c.get("routing").and_then(|v| v.as_object());
+    let ds = r.and_then(|r| r.get("domainStrategy")).and_then(|v| v.as_str()).unwrap_or("AsIs");
+    routing.insert("domainStrategy".into(), json!(one_of(ds, &["AsIs", "IPIfNonMatch", "IPOnDemand"], "域名策略")?));
+    let rules = r.and_then(|r| r.get("rules")).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    if rules.len() > 200 {
+        return Err("路由规则最多 200 条".into());
+    }
+    for (i, rule) in rules.iter().enumerate() {
+        let n = i + 1;
+        let obj = rule.as_object().ok_or(format!("第 {n} 条路由规则格式不对"))?;
+        if obj.contains_key("balancerTag") {
+            return Err(format!("第 {n} 条路由规则：面板暂不支持负载均衡（balancerTag）"));
+        }
+        let t = obj.get("outboundTag").and_then(|v| v.as_str()).unwrap_or("");
+        if !tags.iter().any(|x| x == t) {
+            return Err(format!("第 {n} 条路由规则指向不存在的出站「{t}」"));
+        }
+    }
+    routing.insert("rules".into(), Value::Array(rules));
+
+    let mut m = Map::new();
+    m.insert("inbound".into(), Value::Object(inbound));
+    m.insert("outbounds".into(), Value::Array(outs));
+    m.insert("routing".into(), Value::Object(routing));
+    if let Some(v) = c.get("dns").filter(|v| v.is_object()) {
+        m.insert("dns".into(), v.clone());
+    }
+    m.insert("core".into(), json!("xray"));
+    Ok(Value::Object(m))
+}
 
 /// gost 引导模式可选的 relay 隧道传输协议
 pub const GOST_PROTOCOLS: &[&str] = &["tls", "mtls", "ws", "mws", "wss", "mwss", "kcp", "quic", "ssh"];
@@ -79,10 +219,6 @@ fn check_port(p: i64, label: &str) -> R<i64> {
 fn req_port(c: &Map<String, Value>, k: &str, label: &str) -> R<i64> {
     let p = get_int(c, k)?.ok_or_else(|| format!("请填写{label}"))?;
     check_port(p, label)
-}
-
-fn opt_port(c: &Map<String, Value>, k: &str, label: &str) -> R<Option<i64>> {
-    get_int(c, k)?.map(|p| check_port(p, label)).transpose()
 }
 
 /// 去掉 [ ]，与旧版 trim_address 一致
@@ -124,12 +260,6 @@ pub fn check_text(v: &str, label: &str) -> R<String> {
     Ok(v.to_string())
 }
 
-/// caddy 反代路径：只允许 URL 路径安全字符
-pub fn check_url_path(v: &str) -> R<String> {
-    let ok = v.starts_with('/') && v.len() <= 256 && v.chars().all(|c| c.is_ascii_alphanumeric() || "/-._~".contains(c));
-    if ok { Ok(v.to_string()) } else { Err(format!("无效的路径：{v}（只能包含字母、数字和 / - . _ ~，且以 / 开头）")) }
-}
-
 fn one_of(v: &str, allowed: &[&str], label: &str) -> R<String> {
     if allowed.contains(&v) { Ok(v.to_string()) } else { Err(format!("无效的{label}：{v}")) }
 }
@@ -150,7 +280,7 @@ pub fn validate(method: &str, config: &Value, port: &Port) -> R<Value> {
         _ => return Err("config 必须是对象".into()),
     };
     let out = match method {
-        "iptables" | "socat" | "tiny_port_mapper" => {
+        "iptables" | "socat" => {
             if let Some(ip) = get_str(&c, "remote_ip") {
                 if !is_ip(&ip) {
                     return Err(format!("无效的 IP：{ip}"));
@@ -158,16 +288,6 @@ pub fn validate(method: &str, config: &Value, port: &Port) -> R<Value> {
             }
             json!({
                 "type": forward_type(&c),
-                "remote_address": check_host(&req_str(&c, "remote_address", "目标地址")?, "目标地址")?,
-                "remote_port": req_port(&c, "remote_port", "目标端口")?,
-            })
-        }
-        "ehco" => {
-            let lt = one_of(&req_str(&c, "listen_type", "监听类型")?, &["raw", "ws", "wss", "mwss"], "监听类型")?;
-            let tt = one_of(&req_str(&c, "transport_type", "传输类型")?, &["raw", "ws", "wss", "mwss"], "传输类型")?;
-            json!({
-                "listen_type": lt,
-                "transport_type": tt,
                 "remote_address": check_host(&req_str(&c, "remote_address", "目标地址")?, "目标地址")?,
                 "remote_port": req_port(&c, "remote_port", "目标端口")?,
             })
@@ -217,54 +337,8 @@ pub fn validate(method: &str, config: &Value, port: &Port) -> R<Value> {
             };
             json!({ "expire_second": secs, "expire_time": expire_time })
         }
-        "v2ray" => {
-            let inbound = c.get("inbound").filter(|v| v.is_object()).cloned().ok_or("请配置 inbound")?;
-            let outbound = c.get("outbound").filter(|v| v.is_object()).cloned().ok_or("请配置 outbound")?;
-            let mut m = Map::new();
-            m.insert("inbound".into(), inbound);
-            m.insert("outbound".into(), outbound);
-            for k in ["custom_inbound", "custom_outbound"] {
-                m.insert(k.into(), Value::Bool(c.get(k).and_then(|v| v.as_bool()).unwrap_or(false)));
-            }
-            // tls_settings 会写进 Caddyfile，域名 / 路径 / 协议都必须严格校验
-            if let Some(ts) = c.get("tls_settings").and_then(|v| v.as_object()) {
-                let mut t = ts.clone();
-                if let Some(d) = t.get("domain").and_then(|v| v.as_str()).map(str::trim).filter(|d| !d.is_empty()) {
-                    let d = check_host(d, "域名")?;
-                    if is_ip(&d) {
-                        return Err("TLS 域名不能是 IP".into());
-                    }
-                    t.insert("domain".into(), json!(d));
-                }
-                if let Some(p) = t.get("path").and_then(|v| v.as_str()).filter(|p| !p.is_empty()) {
-                    t.insert("path".into(), json!(check_url_path(p)?));
-                }
-                if let Some(pr) = t.get("protocol").and_then(|v| v.as_str()).filter(|p| !p.is_empty()) {
-                    t.insert("protocol".into(), json!(one_of(pr, &["ws", "h2"], "反代协议")?));
-                }
-                for (k, v) in &t {
-                    if let Some(sv) = v.as_str() {
-                        check_text(sv, k)?;
-                    }
-                }
-                m.insert("tls_settings".into(), Value::Object(t));
-            }
-            for k in ["routing", "dns"] {
-                if let Some(v) = c.get(k).filter(|v| v.is_object()) {
-                    m.insert(k.into(), v.clone());
-                }
-            }
-            if let Some(tp) = get_str(&c, "tls_provider") {
-                m.insert("tls_provider".into(), Value::String(check_text(&tp, "TLS 提供方")?));
-            }
-            if let Some(rp) = get_int(&c, "reverse_proxy")? {
-                m.insert("reverse_proxy".into(), json!(rp));
-            }
-            if let Some(core) = get_str(&c, "core") {
-                m.insert("core".into(), Value::String(one_of(&core, &["v2ray", "xray"], "v2ray 内核")?));
-            }
-            Value::Object(m)
-        }
+        // Xray：入站 / 出站 / 路由三个模块（方式标识沿用 v2ray）
+        "v2ray" => validate_xray(&c)?,
         "realm" => {
             let cmd = one_of(
                 &get_str(&c, "command").unwrap_or_else(|| "tcp".into()),
@@ -277,71 +351,14 @@ pub fn validate(method: &str, config: &Value, port: &Port) -> R<Value> {
                 "remote_port": req_port(&c, "remote_port", "目标端口")?,
             })
         }
-        "brook" => {
-            let cmd = one_of(
-                &req_str(&c, "command", "brook 模式")?,
-                &["relay", "server", "wsserver", "client", "wsclient"],
-                "brook 模式",
-            )?;
-            let password = get_str(&c, "password").map(|p| check_text(&p, "密码")).transpose()?;
-            if cmd != "relay" && password.is_none() {
-                return Err("隧道模式必须设置密码".into());
-            }
-            if let Some(ip) = get_str(&c, "remote_ip") {
-                if !is_ip(&ip) {
-                    return Err(format!("无效的 IP：{ip}"));
-                }
-            }
-            let mut m = Map::new();
-            m.insert("command".into(), json!(cmd));
-            if let Some(a) = get_str(&c, "remote_address") {
-                m.insert("remote_address".into(), json!(check_host(&a, "目标地址")?));
-            }
-            if let Some(p) = opt_port(&c, "remote_port", "目标端口")? {
-                m.insert("remote_port".into(), json!(p));
-            }
-            if let Some(a) = get_str(&c, "server_address") {
-                m.insert("server_address".into(), json!(check_host(&a, "服务端地址")?));
-            }
-            if let Some(p) = opt_port(&c, "server_port", "服务端端口")? {
-                m.insert("server_port".into(), json!(p));
-            }
-            if let Some(p) = password {
-                m.insert("password".into(), json!(p));
-            }
-            if cmd == "relay" || cmd.ends_with("client") {
-                if !m.contains_key("remote_address") || !m.contains_key("remote_port") {
-                    return Err("请填写目标地址和端口".into());
-                }
-            }
-            if cmd.ends_with("client") && (!m.contains_key("server_address") || !m.contains_key("server_port")) {
-                return Err("请填写 brook 服务端地址和端口".into());
-            }
-            Value::Object(m)
-        }
-        "wstunnel" => {
-            let ft = one_of(&req_str(&c, "forward_type", "转发类型")?.to_uppercase(), &["TCP", "UDP"], "转发类型")?;
-            let proto = one_of(&req_str(&c, "protocol", "协议")?, &["ws", "wss"], "协议")?;
-            let ct = one_of(&req_str(&c, "client_type", "运行模式")?, &["server", "client"], "运行模式")?;
-            let mut m = Map::new();
-            m.insert("forward_type".into(), json!(ft));
-            m.insert("protocol".into(), json!(proto));
-            m.insert("client_type".into(), json!(ct));
-            m.insert("proxy_port".into(), json!(req_port(&c, "proxy_port", "代理端口")?));
-            if let Some(a) = get_str(&c, "remote_address") {
-                m.insert("remote_address".into(), json!(check_host(&a, "目标地址")?));
-            }
-            if let Some(p) = opt_port(&c, "remote_port", "目标端口")? {
-                m.insert("remote_port".into(), json!(p));
-            }
-            if ct == "client" && (!m.contains_key("remote_address") || !m.contains_key("remote_port")) {
-                return Err("客户端模式请填写服务端地址和端口".into());
-            }
-            Value::Object(m)
-        }
         "shadowsocks" => {
+            let raw = req_str(&c, "encryption", "加密方式")?;
+            let enc = one_of(ss_cipher(&raw), SS_ENCRYPTIONS, "加密方式")
+                .map_err(|_| format!("shadowsocks-rust 不支持加密方式 {raw}，请重新选择"))?;
             let pw = check_text(&req_str(&c, "password", "密码")?, "密码")?;
-            let enc = one_of(&req_str(&c, "encryption", "加密方式")?, SS_ENCRYPTIONS, "加密方式")?;
+            if let Some(len) = ss2022_key_len(&enc) {
+                check_ss2022_key(&enc, &pw, len)?;
+            }
             json!({ "password": pw, "encryption": enc, "udp": c.get("udp").and_then(|v| v.as_bool()).unwrap_or(false) })
         }
         "haproxy" => {
@@ -366,7 +383,6 @@ pub fn validate(method: &str, config: &Value, port: &Port) -> R<Value> {
             let nodes = nodes.iter().map(|n| normalize_host_port(n)).collect::<R<Vec<_>>>()?;
             json!({ "mode": mode, "maxconn": maxconn, "send_proxy": send_proxy, "balance_mode": balance, "backend_nodes": nodes })
         }
-        "caddy" | "node_exporter" => json!({}),
         other => return Err(format!("{other} 暂不支持")),
     };
     Ok(out)
@@ -550,13 +566,6 @@ mod tests {
     }
 
     #[test]
-    fn brook_requires_password_for_tunnel() {
-        assert!(validate("brook", &json!({"command": "server"}), &port(1, None)).is_err());
-        assert!(validate("brook", &json!({"command": "server", "password": "x"}), &port(1, None)).is_ok());
-        assert!(validate("brook", &json!({"command": "relay", "remote_address": "a.com", "remote_port": 1}), &port(1, None)).is_ok());
-    }
-
-    #[test]
     fn iperf_expire() {
         let v = validate("iperf", &json!({"expire_second": 0}), &port(1, None)).unwrap();
         assert_eq!(v["expire_second"], 600);
@@ -613,25 +622,15 @@ mod tests {
     fn rejects_injection() {
         let p = port(8080, None);
         for bad in ["1.2.3.4\nExecStartPre=/bin/sh", "a.com; rm -rf /", "a.com\" & id & \"", "$(id)", "a b", "`id`", "a.com:1/../x"] {
-            for m in ["iptables", "socat", "realm", "tiny_port_mapper"] {
+            for m in ["iptables", "socat", "realm"] {
                 assert!(validate(m, &json!({"remote_address": bad, "remote_port": 1}), &p).is_err(), "{m} 接受了 {bad:?}");
             }
-            assert!(validate("ehco", &json!({"listen_type": "raw", "transport_type": "raw", "remote_address": bad, "remote_port": 1}), &p).is_err());
-            assert!(validate("brook", &json!({"command": "client", "password": "x", "remote_address": "a.com", "remote_port": 1, "server_address": bad, "server_port": 1}), &p).is_err());
-            assert!(validate("wstunnel", &json!({"forward_type": "TCP", "protocol": "ws", "client_type": "client", "proxy_port": 1, "remote_address": bad, "remote_port": 1}), &p).is_err());
             assert!(validate("haproxy", &json!({"backend_nodes": [format!("{bad}:80")]}), &p).is_err());
         }
         // 密码可以有特殊字符（会被正确转义），但不能有换行
-        assert!(validate("brook", &json!({"command": "server", "password": "p@ss \"$w0rd%"}), &p).is_ok());
-        assert!(validate("brook", &json!({"command": "server", "password": "x\nExecStartPre=/bin/id"}), &p).is_err());
-        assert!(validate("shadowsocks", &json!({"password": "a\rb", "encryption": "chacha20"}), &p).is_err());
+        assert!(validate("shadowsocks", &json!({"password": "p@ss \"$w0rd%", "encryption": "aes-256-gcm"}), &p).is_ok());
+        assert!(validate("shadowsocks", &json!({"password": "a\rb", "encryption": "aes-256-gcm"}), &p).is_err());
         assert!(validate("gost", &json!({"ServeNodes": ["tcp://:8080/1.1.1.1:80\nX"]}), &p).is_err());
-        // caddy 反代域名 / 路径
-        let v2 = |ts: Value| json!({"inbound": {}, "outbound": {}, "tls_settings": ts});
-        assert!(validate("v2ray", &v2(json!({"domain": "v2.example.com", "path": "/abc", "protocol": "ws"})), &p).is_ok());
-        assert!(validate("v2ray", &v2(json!({"domain": "a.com {\n file_server", "path": "/a"})), &p).is_err());
-        assert!(validate("v2ray", &v2(json!({"domain": "a.com", "path": "/a\n}"})), &p).is_err());
-        assert!(validate("v2ray", &v2(json!({"domain": "a.com", "path": "/a", "protocol": "grpc"})), &p).is_err());
         // 正常的 IP / 域名 / IPv6 仍然可用
         for ok in ["1.2.3.4", "example.com", "[2001:db8::1]", "a-b_c.example.co.uk"] {
             assert!(validate("iptables", &json!({"remote_address": ok, "remote_port": 1}), &p).is_ok(), "{ok}");
@@ -641,5 +640,82 @@ mod tests {
     #[test]
     fn unknown_method() {
         assert!(validate("nope", &json!({}), &port(1, None)).is_err());
+        // 已移除的方式不能再创建
+        for m in ["brook", "caddy", "ehco", "wstunnel", "tiny_port_mapper", "node_exporter"] {
+            assert!(validate(m, &json!({}), &port(1, None)).is_err(), "{m}");
+        }
+    }
+
+    #[test]
+    fn shadowsocks_rust_ciphers() {
+        let p = port(1, None);
+        let ss = |enc: &str, pw: &str| validate("shadowsocks", &json!({"encryption": enc, "password": pw}), &p);
+        // 旧名称自动换成新名称
+        assert_eq!(ss("AEAD_CHACHA20_POLY1305", "x").unwrap()["encryption"], "chacha20-ietf-poly1305");
+        // shadowsocks-rust 不支持的旧加密
+        assert!(ss("salsa20", "x").is_err());
+        assert!(ss("2022-blake3-chacha8-poly1305", "x").is_err());
+        // 2022：密钥长度必须正好对上
+        assert!(ss("2022-blake3-aes-128-gcm", "AAAAAAAAAAAAAAAAAAAAAA==").is_ok()); // 16 字节
+        assert!(ss("2022-blake3-aes-256-gcm", "AAAAAAAAAAAAAAAAAAAAAA==").is_err()); // 不够 32 字节
+        assert!(ss("2022-blake3-aes-256-gcm", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").is_ok());
+        assert!(ss("2022-blake3-aes-128-gcm", "hello-kitty").is_err());
+    }
+
+    #[test]
+    fn v2ray_always_uses_xray_and_drops_caddy_tls() {
+        let v = validate(
+            "v2ray",
+            &json!({"inbound": {"protocol": "vmess"}, "outbound": {"protocol": "freedom"}, "core": "v2ray", "reverse_proxy": 3, "tls_provider": "3", "tls_settings": {"domain": "a.com"}}),
+            &port(1, None),
+        )
+        .unwrap();
+        assert_eq!(v["core"], "xray");
+        assert!(v.get("reverse_proxy").is_none() && v.get("tls_settings").is_none() && v.get("tls_provider").is_none());
+        // 旧版单个 outbound 转成 outbounds，并补上标识
+        assert_eq!(v["outbounds"], json!([{"protocol": "freedom", "tag": "direct"}]));
+        assert_eq!(v["inbound"]["tag"], "in");
+    }
+
+    #[test]
+    fn xray_inbound_outbound_router() {
+        let p = port(1, None);
+        let x = |cfg: Value| validate("v2ray", &cfg, &p);
+        let ok = json!({
+            "inbound": {"protocol": "vless", "port": 9, "streamSettings": {"method": "raw", "security": "reality"}},
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}],
+            "routing": {"domainStrategy": "IPIfNonMatch", "rules": [{"ip": ["geoip:private"], "outboundTag": "block"}]},
+        });
+        let v = x(ok.clone()).unwrap();
+        assert!(v["inbound"].get("port").is_none());
+        assert_eq!(v["routing"]["rules"][0]["outboundTag"], "block");
+        // 规则指向不存在的出站
+        let mut bad = ok.clone();
+        bad["routing"]["rules"][0]["outboundTag"] = json!("nope");
+        assert!(x(bad).is_err());
+        // 出站标识重复 / 非法
+        let mut bad = ok.clone();
+        bad["outbounds"][1]["tag"] = json!("direct");
+        assert!(x(bad).is_err());
+        let mut bad = ok.clone();
+        bad["outbounds"][1]["tag"] = json!("a b");
+        assert!(x(bad).is_err());
+        // 新版已移除的传输
+        for net in ["h2", "quic", "domainsocket"] {
+            let mut bad = ok.clone();
+            bad["inbound"]["streamSettings"] = json!({"network": net});
+            assert!(x(bad).is_err(), "{net}");
+        }
+        // 代理出站必须有服务器地址和端口
+        let mut bad = ok.clone();
+        bad["outbounds"][1] = json!({"tag": "proxy", "protocol": "vless", "settings": {"address": "", "port": 443}});
+        assert!(x(bad).is_err());
+        let mut good = ok.clone();
+        good["outbounds"][1] = json!({"tag": "block", "protocol": "vless", "settings": {"address": "a.example.com", "port": 443, "id": "x"}});
+        assert!(x(good).is_ok());
+        // 不在白名单里的协议
+        let mut bad = ok.clone();
+        bad["outbounds"][0]["protocol"] = json!("loopback");
+        assert!(x(bad).is_err());
     }
 }

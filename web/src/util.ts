@@ -127,6 +127,13 @@ export function randomPassword(len = 16) {
   return [...b].map((x) => chars[x % chars.length]).join("");
 }
 
+/** len 字节的随机密钥，标准 Base64（带 = 填充） */
+export function randomKeyBase64(len: number): string {
+  const b = new Uint8Array(len);
+  crypto.getRandomValues(b);
+  return btoa(String.fromCharCode(...b));
+}
+
 export async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);

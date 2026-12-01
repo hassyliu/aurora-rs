@@ -219,14 +219,13 @@ impl Worker {
                 let Some(server) = db::get_server(c, server_id)? else { return Ok(None) };
                 let Some(port) = db::get_port(c, port_id)? else { return Ok(None) };
                 let Some(rule) = db::get_rule_by_port(c, port_id)? else { return Ok(None) };
-                let all = db::list_rules_for_server(c, server_id)?;
-                Ok(Some((server, port, rule, all)))
+                Ok(Some((server, port, rule)))
             })
             .await?;
-        let Some((server, port, rule, all)) = loaded else { return Ok(()) };
+        let Some((server, port, rule)) = loaded else { return Ok(()) };
         self.set_status(server_id, port_id, "applying").await;
         let mut log = vec![format!("[{}] 部署 {} 到端口 {}", chrono::Local::now().format("%F %T"), rule.method, port.num)];
-        let result = self.apply_rule_inner(&server, &port, &rule, &all, &mut log).await;
+        let result = self.apply_rule_inner(&server, &port, &rule, &mut log).await;
         let (status, error) = match &result {
             Ok(()) => ("active", None),
             Err(e) => ("failed", Some(format!("{e:#}"))),
@@ -265,7 +264,6 @@ impl Worker {
         server: &Server,
         port: &Port,
         rule: &Rule,
-        all: &[(Port, Rule)],
         log: &mut Vec<String>,
     ) -> Result<()> {
         if server.method_disabled(&rule.method) {
@@ -288,18 +286,7 @@ impl Worker {
             return Ok(());
         }
 
-        // v2ray 使用 caddy 提供 TLS 时，先更新 caddy 配置（与旧版 rule_runner 一致）
-        if rule.method == "v2ray" {
-            if let Some(proxy_port_id) = rule.cfg_i64("reverse_proxy") {
-                if let Some((pp, pr)) = all.iter().find(|(p, r)| p.id == proxy_port_id && r.method == "caddy") {
-                    log.push(format!("更新 caddy 反向代理（端口 {}）", pp.num));
-                    if let Err(e) = self.deploy_app(&sess, server, pp, pr, all, log).await {
-                        log.push(format!("caddy 更新失败：{e:#}"));
-                    }
-                }
-            }
-        }
-        self.deploy_app(&sess, server, port, rule, all, log).await
+        self.deploy_app(&sess, server, port, rule, log).await
     }
 
     async fn deploy_app(
@@ -308,11 +295,10 @@ impl Worker {
         server: &Server,
         port: &Port,
         rule: &Rule,
-        all: &[(Port, Rule)],
         log: &mut Vec<String>,
     ) -> Result<()> {
         let custom_dns = self.core.cfg.dns_server.clone();
-        let spec = apps::build(&BuildCtx { server, port, rule, server_rules: all, custom_dns: custom_dns.as_deref() }).await?;
+        let spec = apps::build(&BuildCtx { port, rule, custom_dns: custom_dns.as_deref() }).await?;
         if !spec.rule_updates.is_empty() {
             self.update_rule_cfg(port.id, spec.rule_updates.clone()).await?;
         }
@@ -579,7 +565,7 @@ impl Worker {
         let rules = self.core.db.call(|c| db::list_all_rules(c)).await?;
         let custom = self.core.cfg.dns_server.clone();
         for (p, r) in rules {
-            if !matches!(r.method.as_str(), "iptables" | "brook" | "tiny_port_mapper") || r.status != "active" {
+            if r.method != "iptables" || r.status != "active" {
                 continue;
             }
             let (Some(addr), Some(old_ip)) = (r.cfg_str("remote_address"), r.cfg_str("remote_ip")) else { continue };

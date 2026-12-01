@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::Args;
 
 /// 默认的被控机工具下载源：0.18.9 后端仓库中随附的二进制（与旧版完全一致）。
-pub const DEFAULT_TOOLS_BASE_URL: &str = "https://raw.githubusercontent.com/Aurora-Admin-Panel/backend/cc215fb7962cd64c8db48aca61350d7fff1a5502/ansible/project/files";
+pub const DEFAULT_TOOLS_BASE_URL: &str = "https://pub-d9adb6a4dea04600a796af7cf3d810e4.r2.dev/pf";
 
 #[derive(Args, Debug, Clone)]
 pub struct Config {

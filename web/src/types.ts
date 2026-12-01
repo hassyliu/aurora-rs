@@ -73,7 +73,6 @@ export interface SystemFacts {
 export interface ServerConfig {
   system?: SystemFacts;
   init?: string;
-  domains?: Record<string, Record<string, { path?: string; protocol?: string }>>;
   [key: string]: unknown;
 }
 

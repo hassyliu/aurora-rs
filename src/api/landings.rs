@@ -16,7 +16,7 @@ use crate::validate::{check_host, check_text};
 use crate::worker::Job;
 
 /// 支持引用落地的方式（配置里有 remote_address / remote_port）
-pub const LANDING_METHODS: &[&str] = &["iptables", "socat", "tiny_port_mapper", "realm", "ehco", "brook", "wstunnel", "gost"];
+pub const LANDING_METHODS: &[&str] = &["iptables", "socat", "realm", "gost"];
 
 /// 只列出调用者仍有权访问的端口（端口被收回后不再暴露服务器名与端口）
 fn landing_json(c: &Connection, user: &db::User, l: &Landing) -> Result<Value, AppError> {

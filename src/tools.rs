@@ -1,4 +1,4 @@
-//! 被控机工具（gost / realm / v2ray …）的目录、下载缓存与远端安装。
+//! 被控机工具（gost / realm / xray …）的目录、下载缓存与远端安装。
 //!
 //! 二进制与旧版 0.18.9 完全一致（同一文件、同一路径），面板首次需要时从下载源获取、
 //! 校验 SHA256 后缓存到 `<data>/tools/`，再通过 SSH 推送到被控机。被控机无需访问外网。
@@ -17,9 +17,9 @@ use crate::ssh::{Session, sh_quote};
 pub struct ToolFile {
     pub dest: &'static str,
     pub mode: &'static str,
-    /// (文件名, sha256)
-    pub amd64: Option<(&'static str, &'static str)>,
-    pub arm64: Option<(&'static str, &'static str)>,
+    /// 下载源上的文件名（按架构）；不做 SHA256 校验
+    pub amd64: Option<&'static str>,
+    pub arm64: Option<&'static str>,
 }
 
 pub enum Source {
@@ -48,63 +48,15 @@ macro_rules! f {
 
 pub static TOOLS: &[Tool] = &[
     Tool {
-        key: "brook",
-        source: Source::Files(&[f!(
-            "/usr/local/bin/brook",
-            "755",
-            Some(("brook_linux_amd64_v20220406", "8ea27effcddff1590bbd9ea65b1c7020aa40ee7c7bd14ce2f729835392db587d")),
-            Some(("brook_linux_arm64_v20220406", "8f46f95b9f959125acdd329dd4b6e54cd36814ea4ab6f648ec03bb4460e8c35b"))
-        )]),
-        version_cmd: "/usr/local/bin/brook -v",
-        fallback_version: "brook v20220406",
-        post_install: None,
-    },
-    Tool {
-        key: "caddy",
-        source: Source::Files(&[f!(
-            "/usr/local/bin/caddy",
-            "755",
-            Some(("caddy_2.4.5_linux_amd64", "5ed34fdd0dc6088ab8db9a428612adbe419384b5b6c6a4bf4f647929869f19cb")),
-            None
-        )]),
-        version_cmd: "/usr/local/bin/caddy version",
-        fallback_version: "v2.4.5",
-        post_install: None,
-    },
-    Tool {
-        key: "ehco",
-        source: Source::Files(&[f!(
-            "/usr/local/bin/ehco",
-            "755",
-            Some(("ehco_1.1.1_linux_amd64", "e241b9b894ea9a1c6c23f03d42d11bf806f706fa9bc712f8d542f734f9690804")),
-            Some(("ehco_1.1.1_linux_arm64", "de0eeeb5e74d9f4adbfa6ad6e00a627fe893e47499960d6d683923faec1b2f53"))
-        )]),
-        version_cmd: "/usr/local/bin/ehco -v",
-        fallback_version: "ehco 1.1.1",
-        post_install: None,
-    },
-    Tool {
         key: "gost",
         source: Source::Files(&[f!(
             "/usr/local/bin/gost",
             "755",
-            Some(("gost-linux-amd64-2.11.2", "64e8d02bfe9c2f674c1f5fcd56a02b6fb30eb5e3abc8e9d13ab22d296cab12d7")),
-            Some(("gost-linux-armv8-2.11.2", "8d237f8a818ca59b35ec6faf6ceff7ae82ffad3240ec0de0938b5b3d9012fff0"))
+            Some("gost-linux-amd64-2.11.2"),
+            Some("gost-linux-armv8-2.11.2")
         )]),
         version_cmd: "/usr/local/bin/gost -V",
         fallback_version: "gost 2.11.2",
-        post_install: None,
-    },
-    Tool {
-        key: "node_exporter",
-        source: Source::Files(&[f!(
-            "/usr/local/bin/node_exporter",
-            "755",
-            Some(("node_exporter_linux-amd64_v1.1.1", "7b1285e8e9c4ce75c67d83246b713b54f2689dd3b72405078feff471afad4d25")),
-            Some(("node_exporter_linux-arm64_v1.1.1", "e96568a264781f4b5cfeffa8b545393ca83899ac0c020b4a6d328f77dc9a988b"))
-        )]),
-        version_cmd: "/usr/local/bin/node_exporter --version",
-        fallback_version: "node_exporter 1.1.1",
         post_install: None,
     },
     Tool {
@@ -112,93 +64,51 @@ pub static TOOLS: &[Tool] = &[
         source: Source::Files(&[f!(
             "/usr/local/bin/realm",
             "755",
-            Some(("realm-x86_64_v2.2.2", "20b0635cdc3482b3465e0647d69d60e29b3ecb27a52ed89a954afeaea10851c8")),
-            Some(("realm-aarch64_v2.2.2", "8bd5a94769b352bba0f3a3783c40a720a729463e48f224d7b9c53e9af44bbf9e"))
+            Some("realm-x86_64_v2.2.2"),
+            Some("realm-aarch64_v2.2.2")
         )]),
         version_cmd: "/usr/local/bin/realm --version",
         fallback_version: "realm 2.2.2",
         post_install: None,
     },
+    // shadowsocks-rust（musl 静态版，官方 Release 的压缩包里单独取出 ssserver）
+    // key 换了名字：装过旧版 shadowsocks-go 的服务器会自动安装新版
     Tool {
-        key: "shadowsocks",
-        source: Source::Files(&[
-            f!(
-                "/usr/local/bin/shadowsocks_go",
-                "755",
-                Some(("shadowsocks-server-linux-amd64_1.2.1", "c587808ea2d6489b20a99ad0ca74c04519efd7cdb4de2fc3c9de3de6573220c1")),
-                Some(("shadowsocks-server-linux-arm64_1.2.2", "6055e40833e07b3e12d890d85d87cd472dcfa015cb1f942b078b2c93eccee682"))
-            ),
-            f!(
-                "/usr/local/bin/shadowsocks_go2",
-                "755",
-                Some(("shadowsocks2-linux-amd64-v0.1.5", "067b763db48a07d281506f8b8a5bf479821e4e981d1292145f8994a00da4458a")),
-                Some(("shadowsocks2-linux-arm64-v0.1.5", "4e9c48f6948b34d59635ffbb11a522fd13e65f2fe70db8fdbdfc9ca2e309c990"))
-            ),
-        ]),
-        version_cmd: "",
-        fallback_version: "go-shadowsocks2 v0.1.5 / shadowsocks-go 1.2",
-        post_install: None,
-    },
-    Tool {
-        key: "tiny_port_mapper",
+        key: "shadowsocks_rust",
         source: Source::Files(&[f!(
-            "/usr/local/bin/tiny_port_mapper",
+            "/usr/local/bin/ssserver",
             "755",
-            Some(("tinymapper_amd64_20200818.0", "3e794ab595fe7350c97b660bd9ed826fb78a18497e6321c48bee68e319de7ae2")),
-            Some(("tinymapper_arm_20200818.0", "573cd49e3e3ba3fb2db33362e6a61c1d34ffa662d149077afaeaad5882254273"))
+            Some("ssserver-x86_64-v1.25.0"),
+            Some("ssserver-aarch64-v1.25.0")
         )]),
-        version_cmd: "",
-        fallback_version: "tinyPortMapper 20200818.0",
+        version_cmd: "/usr/local/bin/ssserver --version",
+        fallback_version: "shadowsocks-rust 1.25.0",
         post_install: None,
     },
     Tool {
-        key: "v2ray",
+        key: "xray",
         source: Source::Files(&[
             f!(
                 "/usr/local/bin/xray",
                 "755",
-                Some(("xray-linux-64_v1.5.3", "e08aea1e9e831aee3a1d17c933f492c8a757554b58706aeeb6f5f85418b4ecbc")),
-                Some(("xray-linux-arm64-v1.5.3", "29ca968f0970d030b7df58e1fd3a8dced82abb606a731d3ef4de85df503757a4"))
-            ),
-            f!(
-                "/usr/local/bin/v2ray",
-                "755",
-                Some(("v2ray-linux-64_v4.44.0", "34ea3827b60d8961c5bf417fd68fe57b4edf4a9b739bc79b6a546eeb9e175b89")),
-                Some(("v2ray-linux-arm64-v8a_v4.44.0", "d40b977e36d37ef8cda25171984ea521bf81337b2b65106321296d359137a9c3"))
-            ),
-            f!(
-                "/usr/local/bin/v2ctl",
-                "755",
-                Some(("v2ctl-linux-64_v4.44.0", "402cd9fa9cc49361cda65cdd7578fc6f67540d77c061d9086aab86e8f36c8f1b")),
-                Some(("v2ctl-linux-arm64-v8a_v4.44.0", "21a10338461faed4c2d17331e47746de0c6d3d8458e6eda767a42c526c32d254"))
+                Some("xray-linux-64-v26.11.9"),
+                Some("xray-linux-arm64-v8a-v26.11.9")
             ),
             f!(
                 "/usr/local/bin/geoip.dat",
                 "644",
-                Some(("geoip.dat", "7cc3d27ae1c59062148d4968f8d98eff9038212111e0bb129f46831198a0750b")),
-                Some(("geoip.dat", "7cc3d27ae1c59062148d4968f8d98eff9038212111e0bb129f46831198a0750b"))
+                Some("geoip-v26.11.9.dat"),
+                Some("geoip-v26.11.9.dat")
             ),
             f!(
                 "/usr/local/bin/geosite.dat",
                 "644",
-                Some(("geosite.dat", "d39a595800d57b8fcfa5924db69b9ab3f1f798cbdaf449afcac78d377ca1c501")),
-                Some(("geosite.dat", "d39a595800d57b8fcfa5924db69b9ab3f1f798cbdaf449afcac78d377ca1c501"))
+                Some("geosite-v26.11.9.dat"),
+                Some("geosite-v26.11.9.dat")
             ),
         ]),
-        version_cmd: "/usr/local/bin/v2ray -version",
-        fallback_version: "v2ray 4.44.0 / xray 1.5.3",
-        post_install: None,
-    },
-    Tool {
-        key: "wstunnel",
-        source: Source::Files(&[f!(
-            "/usr/local/bin/wstunnel",
-            "755",
-            Some(("wstunnel-x64-linux_v4.0", "356b16e87c4185a399129be74e0c48976eedc44a95279dd7697613ba6d6a3fbf")),
-            Some(("wstunnel-aarch64-linux_v4.0", "06ba6b2efcd371acad812b6246d1b73d7b1d9c272f78e5c5a5598c24b8b87b87"))
-        )]),
-        version_cmd: "/usr/local/bin/wstunnel -V",
-        fallback_version: "wstunnel 4.0",
+        version_cmd: "/usr/local/bin/xray version",
+        fallback_version: "xray 26.11.9",
         post_install: None,
     },
     Tool {
@@ -251,8 +161,9 @@ impl ToolCache {
         Self { dir, base_url: base_url.trim_end_matches('/').to_string(), locks: Arc::new(Mutex::new(HashMap::new())) }
     }
 
-    /// 获取文件内容（命中缓存直接读取，否则下载并校验）。
-    pub async fn fetch(&self, name: &str, sha256: &str) -> Result<Vec<u8>> {
+    /// 获取文件内容（命中缓存直接读取，否则下载）。按用户要求不做 SHA256 校验：
+    /// 下载源上的文件名带版本号，换版本就是换文件名；同名文件被替换后需删掉缓存目录里的旧文件。
+    pub async fn fetch(&self, name: &str) -> Result<Vec<u8>> {
         let lock = {
             let mut m = self.locks.lock().await;
             m.entry(name.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
@@ -260,10 +171,9 @@ impl ToolCache {
         let _g = lock.lock().await;
         let path = self.dir.join(name);
         if let Ok(bytes) = tokio::fs::read(&path).await {
-            if hex_sha256(&bytes) == sha256 {
+            if !bytes.is_empty() {
                 return Ok(bytes);
             }
-            tracing::warn!("缓存文件 {} 校验失败，重新下载", path.display());
         }
         let url = format!("{}/{}", self.base_url, name);
         tracing::info!("下载工具 {url}");
@@ -275,9 +185,8 @@ impl ToolCache {
             Ok(data)
         })
         .await??;
-        let got = hex_sha256(&bytes);
-        if got != sha256 {
-            bail!("{name} 校验失败：期望 {sha256}，实际 {got}（请检查下载源 {}）", self.base_url);
+        if bytes.is_empty() {
+            bail!("{name} 下载结果为空（请检查下载源 {}）", self.base_url);
         }
         let tmp = path.with_extension("part");
         tokio::fs::write(&tmp, &bytes).await?;
@@ -304,12 +213,13 @@ pub async fn ensure_installed(
                 format!("无法识别被控机架构（{}），请先在服务器页面点击“连接”刷新系统信息", arch.unwrap_or("未知"))
             })?;
             for file in files.iter() {
-                let (name, sha) = match arch {
+                let name = match arch {
                     "amd64" => file.amd64,
                     _ => file.arm64,
                 }
                 .with_context(|| format!("{} 不支持 {arch} 架构", tool.key))?;
-                // 远端已有相同文件则跳过上传（兼容旧版已安装的服务器）
+                let bytes = cache.fetch(name).await?;
+                // 远端已有相同文件则跳过上传（与刚下载的文件比较哈希）
                 let check = sess
                     .exec(
                         &format!("sha256sum {} 2>/dev/null | cut -d' ' -f1", sh_quote(file.dest)),
@@ -317,11 +227,10 @@ pub async fn ensure_installed(
                         Duration::from_secs(60),
                     )
                     .await?;
-                if check.stdout.trim() == sha {
+                if check.stdout.trim() == hex_sha256(&bytes) {
                     log.push(format!("{} 已是最新", file.dest));
                     continue;
                 }
-                let bytes = cache.fetch(name, sha).await?;
                 log.push(format!("上传 {} → {}（{:.1} MB）", name, file.dest, bytes.len() as f64 / 1048576.0));
                 sess.write_file(file.dest, &bytes, file.mode).await?;
             }
@@ -360,18 +269,17 @@ mod tests {
 
     #[test]
     fn catalog_is_complete() {
-        for key in [
-            "brook", "caddy", "ehco", "gost", "node_exporter", "realm", "shadowsocks", "tiny_port_mapper", "v2ray",
-            "wstunnel", "iperf", "haproxy", "socat",
-        ] {
+        for key in ["gost", "realm", "shadowsocks_rust", "xray", "iperf", "haproxy", "socat"] {
             assert!(get(key).is_some(), "missing tool {key}");
         }
+        for key in ["brook", "caddy", "ehco", "node_exporter", "tiny_port_mapper", "wstunnel", "v2ray", "shadowsocks"] {
+            assert!(get(key).is_none(), "tool {key} should be removed");
+        }
+        // 每个文件两种架构都要有，文件名不能为空
         for t in TOOLS {
             if let Source::Files(files) = &t.source {
                 for f in files.iter() {
-                    for (_, sha) in [f.amd64, f.arm64].into_iter().flatten() {
-                        assert_eq!(sha.len(), 64);
-                    }
+                    assert!(f.amd64.is_some_and(|n| !n.is_empty()) && f.arm64.is_some_and(|n| !n.is_empty()), "{} 缺少架构", f.dest);
                 }
             }
         }

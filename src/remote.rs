@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use crate::apps::{AppSpec, config_path};
-use crate::ssh::{ExecOutput, Session, sh_quote, tail};
+use crate::ssh::{ExecOutput, Session, tail};
 
 pub const IPTABLES_SH: &str = include_str!("../assets/remote/iptables.sh");
 pub const TC_SH: &str = include_str!("../assets/remote/tc.sh");
@@ -14,13 +14,12 @@ pub const INIT_SH: &str = include_str!("../assets/remote/init.sh");
 pub const CLEAN_SH: &str = include_str!("../assets/remote/clean.sh");
 pub const PROBE_SH: &str = include_str!("../assets/remote/probe.sh");
 pub const TEMPLATE_SERVICE: &str = include_str!("../assets/remote/template.service");
-pub const CADDY_TEMPLATE_SERVICE: &str = include_str!("../assets/remote/caddy-template.service");
 
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// 远端脚本版本指纹：变化时自动重新同步到所有服务器
 pub fn scripts_hash() -> String {
-    let all = [IPTABLES_SH, TC_SH, INIT_SH, TEMPLATE_SERVICE, CADDY_TEMPLATE_SERVICE].concat();
+    let all = [IPTABLES_SH, TC_SH, INIT_SH, TEMPLATE_SERVICE].concat();
     crate::tools::hex_sha256(all.as_bytes())[..16].to_string()
 }
 
@@ -58,8 +57,6 @@ pub async fn sync_scripts(sess: &Session) -> Result<()> {
     sess.write_file("/usr/local/bin/iptables.sh", lf(IPTABLES_SH).as_bytes(), "755").await?;
     sess.write_file("/usr/local/bin/tc.sh", lf(TC_SH).as_bytes(), "755").await?;
     sess.write_file("/usr/local/etc/aurora/template.service", lf(TEMPLATE_SERVICE).as_bytes(), "644").await?;
-    sess.write_file("/usr/local/etc/aurora/caddy-template.service", lf(CADDY_TEMPLATE_SERVICE).as_bytes(), "644")
-        .await?;
     Ok(())
 }
 
@@ -109,76 +106,35 @@ pub async fn facts(sess: &Session) -> Result<Value> {
     }))
 }
 
-fn render_unit(template: &str, exec_start: &str, exec_reload: Option<&str>) -> Result<String> {
+fn render_unit(template: &str, exec_start: &str) -> Result<String> {
     // 第二道防线：命令里出现换行就能往单元文件里注入任意指令（如 ExecStartPre）
-    for c in [Some(exec_start), exec_reload].into_iter().flatten() {
-        if c.chars().any(|ch| ch.is_control()) {
-            anyhow::bail!("拒绝部署：启动命令包含换行或控制字符");
-        }
+    if exec_start.chars().any(|ch| ch.is_control()) {
+        anyhow::bail!("拒绝部署：启动命令包含换行或控制字符");
     }
     Ok(lf(template)
         .lines()
-        .map(|l| {
-            if l.starts_with("ExecStart") {
-                format!("ExecStart={exec_start}")
-            } else if l.starts_with("ExecReload") {
-                exec_reload.map(|r| format!("ExecReload={r}")).unwrap_or_else(|| l.to_string())
-            } else {
-                l.to_string()
-            }
-        })
+        .map(|l| if l.starts_with("ExecStart") { format!("ExecStart={exec_start}") } else { l.to_string() })
         .collect::<Vec<_>>()
         .join("\n")
         + "\n")
 }
 
-/// 部署 aurora@<port>.service（对应旧版 roles/app 与 roles/caddy）
+/// 部署 aurora@<port>.service（对应旧版 roles/app）
 pub async fn deploy_service(sess: &Session, port_num: i64, spec: &AppSpec, log: &mut Vec<String>) -> Result<()> {
     let unit_name = format!("aurora@{port_num}");
     let unit_path = format!("/etc/systemd/system/{unit_name}.service");
     let cfg_path = config_path(port_num);
 
     if let Some(content) = &spec.config_file {
-        if spec.is_caddy {
-            let tmp = format!("{cfg_path}-temp");
-            sess.write_file(&tmp, content.as_bytes(), "644").await?;
-            sess.exec(
-                &format!("/usr/local/bin/caddy validate --adapter caddyfile --config {}", sh_quote(&tmp)),
-                None,
-                Duration::from_secs(60),
-            )
-            .await?
-            .ensure_success("caddy 配置校验")?;
-            sess.exec(&format!("mv -f {} {}", sh_quote(&tmp), sh_quote(&cfg_path)), None, Duration::from_secs(30))
-                .await?
-                .ensure_success("写入 caddy 配置")?;
-        } else {
-            sess.write_file(&cfg_path, content.as_bytes(), "644").await?;
-        }
+        sess.write_file(&cfg_path, content.as_bytes(), "644").await?;
         log.push(format!("已写入配置 {cfg_path}"));
     }
 
-    let unit = if spec.is_caddy {
-        render_unit(
-            CADDY_TEMPLATE_SERVICE,
-            &spec.command,
-            Some(&format!("/usr/local/bin/caddy reload --adapter caddyfile --config {cfg_path}")),
-        )?
-    } else {
-        render_unit(TEMPLATE_SERVICE, &spec.command, None)?
-    };
+    let unit = render_unit(TEMPLATE_SERVICE, &spec.command)?;
     sess.write_file(&unit_path, unit.as_bytes(), "644").await?;
     log.push(format!("ExecStart={}", spec.command));
 
-    let start = if spec.is_caddy {
-        format!(
-            "systemctl daemon-reload && systemctl enable {unit_name} >/dev/null 2>&1; \
-             if systemctl is-active --quiet {unit_name}; then systemctl reload {unit_name} || systemctl restart {unit_name}; \
-             else systemctl restart {unit_name}; fi"
-        )
-    } else {
-        format!("systemctl daemon-reload && systemctl enable {unit_name} >/dev/null 2>&1; systemctl restart {unit_name}")
-    };
+    let start = format!("systemctl daemon-reload && systemctl enable {unit_name} >/dev/null 2>&1; systemctl restart {unit_name}");
     let out = sess.exec(&start, None, Duration::from_secs(120)).await?;
     if !out.stdout.trim().is_empty() || !out.stderr.trim().is_empty() {
         log.push(tail(&out.combined(), 2000));
@@ -252,12 +208,10 @@ mod tests {
 
     #[test]
     fn unit_rendering() {
-        let u = render_unit(TEMPLATE_SERVICE, "/usr/local/bin/gost -C /x", None).unwrap();
-        assert!(render_unit(TEMPLATE_SERVICE, "/bin/true\nExecStartPre=/bin/id", None).is_err());
+        let u = render_unit(TEMPLATE_SERVICE, "/usr/local/bin/gost -C /x").unwrap();
+        assert!(render_unit(TEMPLATE_SERVICE, "/bin/true\nExecStartPre=/bin/id").is_err());
         assert!(u.contains("ExecStart=/usr/local/bin/gost -C /x\n"));
         assert_eq!(u.matches("ExecStart").count(), 1);
-        let c = render_unit(CADDY_TEMPLATE_SERVICE, "/a run", Some("/a reload")).unwrap();
-        assert!(c.contains("ExecReload=/a reload"));
     }
 
     #[test]

@@ -7,7 +7,9 @@
 ## 功能
 
 - **服务器**：通过 SSH 管理被控机，实时监控 CPU、内存、磁盘、网速，首次连接时记录主机密钥（TOFU）
-- **端口转发**：iptables、realm、socat、tinyPortMapper、ehco、brook、wstunnel、gost、HAProxy、Shadowsocks、V2Ray、Caddy、iperf、node_exporter
+- **端口转发**：iptables、gost、realm、socat、HAProxy、iperf3
+- **代理**：Shadowsocks（shadowsocks-rust，支持 SS2022 密钥生成与校验）、Xray（入站 / 出站 / 路由三个模块的表单，支持 VLESS + REALITY）
+- **工具下载**：被控机所需的二进制默认从 `https://pub-d9adb6a4dea04600a796af7cf3d810e4.r2.dev/pf` 下载，SHA256 校验后缓存；可用 `--tools-base-url` 或 `AURORA_TOOLS_BASE_URL` 改为自己的镜像
 - **落地**：把常用的转发目标存成落地并分组。设置转发时直接选择，不用再填 IP 和端口；落地换了地址，所有引用它的转发会自动更新并重新部署。每个用户各自维护自己的落地
 - **租户**：把端口分配给用户，支持流量配额、到期时间和限速
 - **流量统计**、DDNS 解析、实时状态推送（SSE）

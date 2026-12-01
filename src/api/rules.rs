@@ -45,9 +45,6 @@ async fn save(st: &AppState, user: db::User, sid: i64, pid: i64, b: RuleBody, cr
             if server.method_disabled(&method) {
                 return Err(AppError::forbidden(format!("该服务器已禁用 {method}")).into());
             }
-            if method == "caddy" && port.display_num() != 443 {
-                return Err(AppError::bad_request("caddy 只能部署在 443 端口").into());
-            }
             let existing = db::get_rule_by_port(c, pid)?;
             match (create, &existing) {
                 (true, Some(_)) => return Err(AppError::forbidden("同一端口只能设置一个功能").into()),

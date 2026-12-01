@@ -151,13 +151,7 @@ function Gauge({
 
 // ---------------------------------------------------------------- 路线条：入口 → 方式 → 目标
 
-const FORWARD = new Set([
-  "iptables",
-  "socat",
-  "tiny_port_mapper",
-  "realm",
-  "ehco",
-]);
+const FORWARD = new Set(["iptables", "socat", "realm"]);
 
 /** 规则的目标：转发类返回地址（以及引用的落地名称），其他方式返回摘要文字 */
 export function ruleTarget(p: Port): {
@@ -168,17 +162,12 @@ export function ruleTarget(p: Port): {
   const r = p.rule;
   if (!r) return {};
   const c = r.config ?? {};
-  const fwd =
-    FORWARD.has(r.method) ||
-    (r.method === "brook" &&
-      (c.command === "relay" || String(c.command).endsWith("client"))) ||
-    (r.method === "wstunnel" && c.client_type === "client");
-  if (fwd && c.remote_address)
+  if (FORWARD.has(r.method) && c.remote_address)
     return {
       landing: r.landing?.name,
       addr: hostPort(c.remote_address, c.remote_port),
     };
-  return { text: ruleSummary(r, p) };
+  return { text: ruleSummary(r) };
 }
 
 export function RouteStrip({ p, compact }: { p: Port; compact?: boolean }) {

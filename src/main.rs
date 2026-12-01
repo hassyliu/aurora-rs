@@ -137,6 +137,9 @@ fn main() -> Result<()> {
                 "导入完成：用户 {}，服务器 {}，服务器用户 {}，端口 {}，端口用户 {}，用量 {}，规则 {}",
                 s.users, s.servers, s.server_users, s.ports, s.port_users, s.usages, s.rules
             );
+            if s.skipped_rules > 0 {
+                println!("已跳过 {} 条使用已移除功能（brook / caddy / ehco 等）的规则，对应端口保留为未配置", s.skipped_rules);
+            }
             println!("提示：请先停止旧面板（docker-compose down），再启动新面板，避免两个面板同时管理同一批服务器。");
             Ok(())
         }

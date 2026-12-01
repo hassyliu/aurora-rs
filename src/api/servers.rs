@@ -264,10 +264,6 @@ pub async fn update_config(State(st): State<AppState>, AdminUser(u): AdminUser, 
                     let allowed = k.strip_suffix("_disabled").is_some_and(|m| METHODS.contains(&m));
                     if allowed {
                         cfg.insert(k, Value::Bool(v.as_bool().unwrap_or(false)));
-                    } else if k == "domains" && v.is_object() {
-                        if let Some(clean) = clean_domains(&v) {
-                            cfg.insert(k, clean);
-                        }
                     }
                 }
             })?;
@@ -436,26 +432,6 @@ pub async fn remove_user(State(st): State<AppState>, AdminUser(me): AdminUser, P
     st.events.send(Event::Ports { server_id: id });
     st.events.send(Event::Users);
     Ok(Json(json!({ "ok": true })))
-}
-
-/// 额外 caddy 域名：{ 域名: { 端口: { path, protocol } } }，不合法的条目直接丢弃
-fn clean_domains(v: &Value) -> Option<Value> {
-    use crate::validate::{check_host, check_url_path};
-    let mut out = Map::new();
-    for (domain, ports) in v.as_object()? {
-        let Ok(d) = check_host(domain, "域名") else { continue };
-        let mut pm = Map::new();
-        for (p, setting) in ports.as_object().into_iter().flatten() {
-            let Ok(pn) = p.parse::<u16>() else { continue };
-            let path = setting.get("path").and_then(|x| x.as_str()).unwrap_or("");
-            let proto = setting.get("protocol").and_then(|x| x.as_str()).unwrap_or("");
-            if check_url_path(path).is_ok() && (proto == "ws" || proto == "h2") {
-                pm.insert(pn.to_string(), json!({ "path": path, "protocol": proto }));
-            }
-        }
-        out.insert(d, Value::Object(pm));
-    }
-    Some(Value::Object(out))
 }
 
 /// 限额配置只保留已知字段

@@ -155,6 +155,8 @@ pub struct ImportStats {
     pub port_users: usize,
     pub usages: usize,
     pub rules: usize,
+    /// 已移除的端口功能（brook / caddy / ehco 等）对应的规则，导入时跳过
+    pub skipped_rules: usize,
 }
 
 pub fn import(c: &mut Connection, text: &str, force: bool) -> Result<ImportStats> {
@@ -275,6 +277,10 @@ pub fn import(c: &mut Connection, text: &str, force: bool) -> Result<ImportStats
     for r in rows("port_forward_rule") {
         // SQLAlchemy 的 Enum 列保存的是枚举名（如 IPTABLES / TINY_PORT_MAPPER）
         let method = r.s("method").unwrap_or_default().to_lowercase();
+        if !crate::validate::METHODS.contains(&method.as_str()) {
+            st.skipped_rules += 1;
+            continue;
+        }
         let mut config = r.json("config");
         if let Value::Object(m) = &mut config {
             m.remove("runner");

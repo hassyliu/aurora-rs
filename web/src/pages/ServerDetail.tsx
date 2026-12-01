@@ -968,8 +968,9 @@ function SettingsTab({ s }: { s: Server }) {
       invalidate: [["server", s.id], ["servers"]],
     },
   );
+  const toolKey = (m: string) => METHOD_INFO[m].tool ?? m;
   const versions = METHOD_ORDER.filter(
-    (m) => typeof s.config?.[m] === "string" && s.config[m],
+    (m) => typeof s.config?.[toolKey(m)] === "string" && s.config[toolKey(m)],
   );
 
   return (
@@ -1035,7 +1036,7 @@ function SettingsTab({ s }: { s: Server }) {
               "已装工具",
               versions.length
                 ? versions
-                    .map((m) => `${METHOD_INFO[m].label} ${s.config[m]}`)
+                    .map((m) => `${METHOD_INFO[m].label} ${s.config[toolKey(m)]}`)
                     .join("，")
                 : "-",
             ],

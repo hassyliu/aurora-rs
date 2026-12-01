@@ -1,9 +1,23 @@
 import { useEffect } from "react";
 import type { Port, Server } from "../types";
-import { Button, Field, Input, NumberInput, Segmented, Select, Switch } from "../ui";
-import { IconDice, IconPlus, IconTrash } from "../ui/icons";
-import { portNum, randomPassword } from "../util";
-import { GOST_PROTOCOLS, SS_ENCRYPTIONS, gostDetect, gostGuidedNodes, gostTemplates } from "./methods";
+import { Button, Field, Input, NumberInput, Segmented, Select, Switch, useToast } from "../ui";
+import { IconCopy, IconDice, IconPlus, IconTrash } from "../ui/icons";
+import { copyText, portNum } from "../util";
+import {
+  GOST_PROTOCOLS,
+  SS_CIPHERS,
+  SS_CIPHER_OPTIONS,
+  SS_DEFAULT,
+  gostDetect,
+  gostGuidedNodes,
+  gostTemplates,
+  ssCipher,
+  ssGenKey,
+  ssIs2022,
+  ssKeyLen,
+  ssKeyValid,
+  ssLink,
+} from "./methods";
 import { LandingTarget } from "./LandingTarget";
 
 export type Cfg = Record<string, any>;
@@ -15,20 +29,9 @@ export interface FormProps {
   server: Server;
 }
 
-function Target(props: FormProps & { label?: string; addrKey?: string; portKey?: string; hint?: string }) {
-  const { value, set, label = "目标", addrKey = "remote_address", portKey = "remote_port", hint } = props;
-  // remote_address 可以直接选择落地
-  if (addrKey === "remote_address") return <LandingTarget {...props} label={label} hint={hint} />;
-  return (
-    <div className="grid2" style={{ gridTemplateColumns: "1fr 140px" }}>
-      <Field label={`${label}地址`} hint={hint ?? "IP 或域名，域名会自动解析并定期更新（DDNS）"}>
-        <Input required value={value[addrKey] ?? ""} onChange={(e) => set({ [addrKey]: e.target.value })} placeholder="1.2.3.4 或 example.com" />
-      </Field>
-      <Field label={`${label}端口`}>
-        <NumberInput required value={value[portKey] ?? ""} onChange={(n) => set({ [portKey]: n })} placeholder="443" />
-      </Field>
-    </div>
-  );
+/** 目标地址 + 端口，可以直接选择落地 */
+function Target(props: FormProps & { label?: string; hint?: string }) {
+  return <LandingTarget {...props} label={props.label ?? "目标"} hint={props.hint} />;
 }
 
 function ForwardType(p: FormProps) {
@@ -67,19 +70,6 @@ function ListEditor({ items, onChange, placeholder, min = 0 }: { items: string[]
   );
 }
 
-function Password({ value, onChange, label = "密码" }: { value: string; onChange: (v: string) => void; label?: string }) {
-  return (
-    <Field label={label}>
-      <div className="input-group">
-        <Input required value={value ?? ""} onChange={(e) => onChange(e.target.value)} autoComplete="off" />
-        <Button onClick={() => onChange(randomPassword())} title="随机生成">
-          <IconDice /> 随机
-        </Button>
-      </div>
-    </Field>
-  );
-}
-
 // ---------------------------------------------------------------- 各方式表单
 
 export function SimpleForward(p: FormProps) {
@@ -112,94 +102,65 @@ export function RealmForm(p: FormProps) {
   );
 }
 
-const EHCO_TYPES = [
-  { value: "raw", label: "raw（不加密）" },
-  { value: "ws", label: "ws" },
-  { value: "wss", label: "wss" },
-  { value: "mwss", label: "mwss（多路复用）" },
-];
+export function ShadowsocksForm(p: FormProps) {
+  const toast = useToast();
+  const enc = ssCipher(String(p.value.encryption ?? SS_DEFAULT));
+  const pw = String(p.value.password ?? "");
+  const is2022 = ssIs2022(enc);
+  const known = SS_CIPHERS.some((c) => c.value === enc);
+  const keyOk = ssKeyValid(enc, pw);
+  const link = known && keyOk ? ssLink(p.server.address, portNum(p.port), enc, pw, `${p.server.name}-${portNum(p.port)}`) : "";
 
-export function EhcoForm(p: FormProps) {
+  // 旧规则里的 AEAD_* 名称换成新写法
+  useEffect(() => {
+    if (p.value.encryption && p.value.encryption !== enc) p.set({ encryption: enc });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   return (
     <div className="stack">
-      <div className="grid2">
-        <Field label="监听类型" hint="本端口接收的流量类型">
-          <Select value={p.value.listen_type ?? "raw"} onChange={(e) => p.set({ listen_type: e.target.value })} options={EHCO_TYPES} />
-        </Field>
-        <Field label="传输类型" hint="发往目标的流量类型">
-          <Select value={p.value.transport_type ?? "raw"} onChange={(e) => p.set({ transport_type: e.target.value })} options={EHCO_TYPES} />
-        </Field>
-      </div>
-      <Target {...p} />
-      <p className="muted small">常见用法：入口机 监听 raw、传输 wss；出口机 监听 wss、传输 raw。</p>
-    </div>
-  );
-}
-
-export function BrookForm(p: FormProps) {
-  const cmd = p.value.command ?? "relay";
-  return (
-    <div className="stack">
-      <Field label="模式">
+      <Field
+        label="加密方式"
+        error={known ? null : `shadowsocks-rust 不支持 ${enc}，请重新选择`}
+        hint={is2022 ? "SS2022：抗重放、性能最好，需要较新的客户端" : SS_CIPHERS.find((c) => c.value === enc)?.group === "stream" ? "流加密已弃用且不安全，只用于兼容老客户端" : "通用 AEAD 加密，几乎所有客户端都支持"}
+      >
         <Select
-          value={cmd}
-          onChange={(e) => p.set({ command: e.target.value })}
-          options={[
-            { value: "relay", label: "relay：直接中继转发" },
-            { value: "server", label: "server：brook 服务端" },
-            { value: "wsserver", label: "wsserver：brook ws 服务端" },
-            { value: "client", label: "client：经 brook 服务端转发" },
-            { value: "wsclient", label: "wsclient：经 brook ws 服务端转发" },
-          ]}
+          value={known ? enc : ""}
+          onChange={(e) => {
+            const m = e.target.value;
+            // 切到 2022 而当前密码不是合格密钥时，自动生成新密钥
+            p.set(ssIs2022(m) && !ssKeyValid(m, pw) ? { encryption: m, password: ssGenKey(m) } : { encryption: m });
+          }}
+          options={[...(known ? [] : [{ value: "", label: "请选择", disabled: true }]), ...SS_CIPHER_OPTIONS]}
         />
       </Field>
-      {cmd !== "relay" && <Password value={p.value.password} onChange={(v) => p.set({ password: v })} />}
-      {cmd.endsWith("client") && <Target {...p} label="brook 服务端" addrKey="server_address" portKey="server_port" hint="另一台运行 brook server / wsserver 的机器" />}
-      {(cmd === "relay" || cmd.endsWith("client")) && <Target {...p} label="落地目标" />}
-    </div>
-  );
-}
-
-export function WstunnelForm(p: FormProps) {
-  const client = (p.value.client_type ?? "client") === "client";
-  return (
-    <div className="stack">
-      <div className="grid3">
-        <Field label="运行模式">
-          <Select
-            value={p.value.client_type ?? "client"}
-            onChange={(e) => p.set({ client_type: e.target.value })}
-            options={[
-              { value: "client", label: "客户端（入口）" },
-              { value: "server", label: "服务端（出口）" },
-            ]}
-          />
-        </Field>
-        <Field label="隧道协议">
-          <Select value={p.value.protocol ?? "ws"} onChange={(e) => p.set({ protocol: e.target.value })} options={[{ value: "ws", label: "ws" }, { value: "wss", label: "wss" }]} />
-        </Field>
-        <Field label="转发协议">
-          <Select value={p.value.forward_type ?? "TCP"} onChange={(e) => p.set({ forward_type: e.target.value })} options={[{ value: "TCP", label: "TCP" }, { value: "UDP", label: "UDP" }]} />
-        </Field>
-      </div>
-      <Field label="出口机本地端口" hint={client ? "隧道到达服务端后，转发到服务端本机的这个端口" : "只允许隧道访问本机的这个端口"}>
-        <NumberInput required value={p.value.proxy_port ?? ""} onChange={(n) => p.set({ proxy_port: n })} />
-      </Field>
-      {client && <Target {...p} label="wstunnel 服务端" hint="运行 wstunnel 服务端的机器地址和端口" />}
-    </div>
-  );
-}
-
-export function ShadowsocksForm(p: FormProps) {
-  return (
-    <div className="stack">
-      <Password value={p.value.password} onChange={(v) => p.set({ password: v })} />
-      <Field label="加密方式">
-        <Select value={p.value.encryption ?? "AEAD_CHACHA20_POLY1305"} onChange={(e) => p.set({ encryption: e.target.value })} options={SS_ENCRYPTIONS.map((x) => ({ value: x, label: x }))} />
+      <Field
+        label={is2022 ? "密钥" : "密码"}
+        error={keyOk ? null : is2022 ? `需要 ${ssKeyLen(enc)} 字节密钥的 Base64，请点“生成”` : null}
+        hint={is2022 ? `${ssKeyLen(enc)} 字节随机密钥的 Base64，等同 ssservice genkey -m "${enc}"` : "可以是任意文字，建议点“生成”使用随机密钥"}
+      >
+        <div className="input-group">
+          <Input required className="font-mono" value={pw} onChange={(e) => p.set({ password: e.target.value.trim() })} autoComplete="off" spellCheck={false} />
+          <Button onClick={() => p.set({ password: ssGenKey(enc) })} title="生成随机密钥">
+            <IconDice /> 生成
+          </Button>
+        </div>
       </Field>
       <Switch checked={!!p.value.udp} onChange={(v) => p.set({ udp: v })} label="同时转发 UDP" />
-      <div className="note-box">
-        连接信息：{p.server.address}:{portNum(p.port)}，加密 {p.value.encryption}
+      <div className="note-box stack" style={{ gap: 6 }}>
+        <div>
+          连接信息：{p.server.address}:{portNum(p.port)}，加密 {enc}
+        </div>
+        {link && (
+          <div className="flex items-center gap-2">
+            <code className="min-w-0 flex-1 truncate font-mono text-[12px]" title={link}>
+              {link}
+            </code>
+            <Button size="sm" onClick={async () => (await copyText(link)) && toast.ok("分享链接已复制")}>
+              <IconCopy /> 复制
+            </Button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -372,29 +333,6 @@ export function IperfForm(p: FormProps) {
       <div className="note-box">
         测速命令：<code>iperf3 -c {p.server.address} -p {portNum(p.port)}</code>
       </div>
-    </div>
-  );
-}
-
-export function CaddyForm(p: FormProps) {
-  return (
-    <div className="stack">
-      <div className="note-box">
-        Caddy 会在 443 端口自动申请证书，并把请求反代到本服务器上设置了「TLS：Caddy」的 V2Ray 规则。域名和路径在 V2Ray 规则里配置。
-      </div>
-      {p.server.config?.domains && Object.keys(p.server.config.domains).length > 0 && (
-        <Field label="已配置的额外域名">
-          <div className="small">{Object.keys(p.server.config.domains).join("，")}</div>
-        </Field>
-      )}
-    </div>
-  );
-}
-
-export function NodeExporterForm(p: FormProps) {
-  return (
-    <div className="note-box">
-      在 {p.server.address}:{portNum(p.port)}/metrics 暴露 Prometheus 指标（包含 iptables 计数）。注意这个端口对外开放，必要时用防火墙限制来源。
     </div>
   );
 }
