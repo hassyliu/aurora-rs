@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::db::{self, Port, Server, User};
 use crate::error::AppError;
 use crate::state::AppState;
+use crate::traffic;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -116,13 +117,16 @@ pub(crate) fn rule_json(r: &db::Rule) -> Value {
 pub(crate) fn port_json(c: &Connection, p: &Port, admin: bool) -> Result<Value, AppError> {
     let usage = db::get_usage(c, p.id)?;
     let rule = db::get_rule_by_port(c, p.id)?;
+    let (config, throttle) = traffic::display_config(p);
     let mut v = json!({
         "id": p.id,
         "server_id": p.server_id,
         "num": p.num,
         "external_num": p.external_num,
         "notes": p.notes,
-        "config": p.config,
+        "config": config,
+        // 因到期 / 超额被临时限速时的实际限速，平时为 null
+        "throttle": throttle,
         "is_active": p.is_active,
         "usage": { "download": usage.download, "upload": usage.upload },
         "rule": rule.as_ref().map(rule_json),

@@ -14,13 +14,14 @@ export function useLiveEvents(enabled: boolean) {
   const qc = useQueryClient();
   useEffect(() => {
     if (!enabled) return;
-    const token = getToken();
-    if (!token) return;
     let es: EventSource | null = null;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
 
     const connect = () => {
+      // 每次重连都重新取：改密码后令牌会更换
+      const token = getToken();
+      if (!token) return;
       es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
       es.onmessage = (m) => {
         let e: ServerEvent;

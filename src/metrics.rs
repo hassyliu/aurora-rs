@@ -108,6 +108,13 @@ impl LiveStatus {
     }
 }
 
+/// 连接错误里带有 SSH 地址、用户名、主机密钥等细节，不给普通用户看
+pub fn hide_error(live: &mut Value) {
+    if live.get("error").is_some_and(|e| !e.is_null()) {
+        live["error"] = json!("服务器暂时无法连接，请联系管理员");
+    }
+}
+
 pub fn live_json(l: Option<&ServerLive>) -> Value {
     match l {
         Some(l) => json!({ "online": l.online, "last_seen": l.last_seen, "error": l.error, "metric": l.sample }),

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api } from "../api";
+import { api, setToken } from "../api";
 import { useAuth, useMe } from "../auth";
 import { useAction } from "../queries";
 import { setSchemePref, systemScheme, useColorScheme, useSchemePref, type SchemePref } from "../theme";
@@ -16,9 +16,11 @@ export function ProfilePage() {
   const [mismatch, setMismatch] = useState(false);
 
   const saveEmail = useAction(() => api.put<User>("/me", { email }), { ok: "邮箱已更新", onSuccess: setUser });
-  const savePw = useAction(() => api.put<User>("/me", { prev_password: pw.prev, new_password: pw.next }), {
+  const savePw = useAction(() => api.put<User & { access_token?: string }>("/me", { prev_password: pw.prev, new_password: pw.next }), {
     ok: "密码已修改",
-    onSuccess: (u) => {
+    onSuccess: ({ access_token, ...u }) => {
+      // 改密码会让旧令牌失效，换上后端返回的新令牌
+      if (access_token) setToken(access_token);
       setUser(u);
       setPw({ prev: "", next: "", again: "" });
     },
@@ -59,7 +61,7 @@ export function ProfilePage() {
             <Field label="当前密码">
               <Input type="password" required autoComplete="current-password" value={pw.prev} onChange={(e) => setPw({ ...pw, prev: e.target.value })} />
             </Field>
-            <Field label="新密码" hint="至少 8 位">
+            <Field label="新密码" hint="至少 8 位。修改后其他设备需要重新登录">
               <Input type="password" required minLength={8} autoComplete="new-password" value={pw.next} onChange={(e) => setPw({ ...pw, next: e.target.value })} />
             </Field>
             <Field label="再次输入新密码" error={mismatch ? "两次输入的密码不一致" : null}>

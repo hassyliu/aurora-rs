@@ -18,6 +18,8 @@ use tokio::sync::Mutex;
 use crate::db::{self, Db, Server};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 连接 + 认证的总时限：认证阶段卡住时不能把这台服务器的任务队列一直堵住
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 首次信任（TOFU）：第一次连接时记录主机密钥指纹，之后指纹变化就拒绝连接，防止中间人。
 struct ClientHandler {
@@ -145,7 +147,9 @@ impl SshPool {
 
     /// 服务器连接信息变更或删除时调用
     pub async fn invalidate(&self, server_id: i64) {
-        if let Some(c) = self.conns.lock().await.remove(&server_id) {
+        // 先放开连接表的锁再断开，避免一台服务器卡住时影响其他服务器
+        let conn = self.conns.lock().await.remove(&server_id);
+        if let Some(c) = conn {
             let _ = c.handle.disconnect(Disconnect::ByApplication, "", "en").await;
         }
     }
@@ -164,7 +168,10 @@ impl SshPool {
             return Ok(Session { conn: c });
         }
         let expected = server.cfg_str("host_key").map(String::from);
-        let conn = Arc::new(self.connect(target, expected.clone()).await?);
+        let conn = tokio::time::timeout(LOGIN_TIMEOUT, self.connect(target, expected.clone()))
+            .await
+            .map_err(|_| anyhow!("SSH 登录超时（{}s）", LOGIN_TIMEOUT.as_secs()))??;
+        let conn = Arc::new(conn);
         // 首次连接：记录主机密钥指纹
         if expected.is_none() {
             if let Some(fp) = conn.host_key.clone() {

@@ -45,8 +45,9 @@ pub async fn clean_server(sess: &Session) -> Result<ExecOutput> {
 }
 
 /// 初始化：安装依赖、同步脚本与 service 模板（对应旧版 server.yml）
-pub async fn init_server(sess: &Session, log: &mut Vec<String>) -> Result<()> {
-    let out = sess.run_script("sh", &lf(INIT_SH), &[], Duration::from_secs(900)).await?;
+pub async fn init_server(sess: &Session, log: &mut Vec<String>, disable_firewall: bool) -> Result<()> {
+    let args: &[String] = if disable_firewall { &["--disable-firewall".into()] } else { &[] };
+    let out = sess.run_script("sh", &lf(INIT_SH), args, Duration::from_secs(900)).await?;
     log.push(tail(&out.combined(), 4000));
     sync_scripts(sess).await?;
     log.push("已同步 iptables.sh / tc.sh / service 模板".into());
@@ -71,6 +72,8 @@ echo "KERNEL=$(uname -r)"
 [ -f /etc/debian_version ] && echo "DEBIAN_VERSION=$(cat /etc/debian_version)"
 [ -f /etc/redhat-release ] && echo "REDHAT=$(cat /etc/redhat-release)"
 [ -d /run/systemd/system ] && echo "SYSTEMD=1"
+systemctl is-active --quiet firewalld 2>/dev/null && echo "FIREWALL=firewalld"
+grep -qi '^ENABLED=yes' /etc/ufw/ufw.conf 2>/dev/null && echo "FIREWALL=ufw"
 exit 0
 "#;
 
@@ -103,6 +106,8 @@ pub async fn facts(sess: &Session) -> Result<Value> {
         "distribution_release": get("CODENAME"),
         "kernel": get("KERNEL"),
         "systemd": get("SYSTEMD") == "1",
+        // 正在运行的系统防火墙（firewalld / ufw），没有则为空
+        "firewall": get("FIREWALL"),
     }))
 }
 
@@ -194,6 +199,18 @@ pub fn running_ports(list_rules: &str) -> std::collections::HashSet<i64> {
     list_rules.lines().filter_map(|l| re.captures(l).and_then(|c| c[1].parse().ok())).collect()
 }
 
+/// 被控机上现有的 tc 限速类别（如 "1:1f90"），用来发现重启后丢失的限速
+pub async fn tc_classes(sess: &Session) -> Result<std::collections::HashSet<String>> {
+    let cmd = "i=$(ip route show default | awk '{for (i = 1; i < NF; i++) if ($i == \"dev\") {print $(i + 1); exit}}'); \
+               tc class show dev \"$i\" 2>/dev/null; tc class show dev ifb0 2>/dev/null; exit 0";
+    let out = sess.exec(cmd, None, Duration::from_secs(30)).await?.ensure_success("读取限速状态")?;
+    Ok(parse_tc_classes(&out.stdout))
+}
+
+fn parse_tc_classes(out: &str) -> std::collections::HashSet<String> {
+    out.lines().filter_map(|l| l.strip_prefix("class htb ")?.split_whitespace().next().map(String::from)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +229,19 @@ mod tests {
         assert!(render_unit(TEMPLATE_SERVICE, "/bin/true\nExecStartPre=/bin/id").is_err());
         assert!(u.contains("ExecStart=/usr/local/bin/gost -C /x\n"));
         assert_eq!(u.matches("ExecStart").count(), 1);
+    }
+
+    #[test]
+    fn tc_class_parsing() {
+        let c = parse_tc_classes("class htb 1:1f90 root prio 0 rate 1Mbit ceil 1Mbit burst 1600b cburst 1600b\nclass htb 2:50 root prio 0\n");
+        assert!(c.contains("1:1f90") && c.contains("2:50") && c.len() == 2);
+    }
+
+    /// 端口号必须整体匹配：操作 443 不能碰 8443（脚本里的 port_rules 是唯一入口）
+    #[test]
+    fn port_match_is_anchored() {
+        assert!(IPTABLES_SH.contains("grep -F -- \" $LOCAL_PORT->\""));
+        assert!(!IPTABLES_SH.contains("COMMENT=\"$LOCAL_PORT"));
     }
 
     #[test]

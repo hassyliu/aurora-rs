@@ -47,8 +47,8 @@ impl Row<'_> {
     }
 }
 
-/// 解析 pg_dump 输出中的所有 COPY 块
-pub fn parse_dump(text: &str) -> HashMap<String, Table> {
+/// 解析 pg_dump 输出中的所有 COPY 块。数据块没有正常结束或列数不对说明文件不完整，直接报错
+pub fn parse_dump(text: &str) -> Result<HashMap<String, Table>> {
     let mut tables = HashMap::new();
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
@@ -58,16 +58,28 @@ pub fn parse_dump(text: &str) -> HashMap<String, Table> {
         let cols_str = cols_part.split(") FROM stdin").next().unwrap_or("");
         let columns: Vec<String> = cols_str.split(',').map(|c| c.trim().trim_matches('"').to_string()).collect();
         let mut table = Table { columns, rows: vec![] };
+        let mut ended = false;
         for data in lines.by_ref() {
             if data == "\\." {
+                ended = true;
                 break;
             }
-            table.rows.push(data.split('\t').map(decode_copy_field).collect());
+            let row: Vec<_> = data.split('\t').map(decode_copy_field).collect();
+            if row.len() != table.columns.len() {
+                bail!("备份文件已损坏：{name} 表第 {} 行有 {} 列，应为 {} 列", table.rows.len() + 1, row.len(), table.columns.len());
+            }
+            table.rows.push(row);
+        }
+        if !ended {
+            bail!("备份文件不完整：{name} 表的数据没有正常结束，请重新导出");
         }
         tables.insert(name, table);
     }
-    tables
+    Ok(tables)
 }
+
+/// 旧版备份里必须有的表（没有数据的表也会导出空的 COPY 块）
+const REQUIRED_TABLES: [&str; 7] = ["user", "server", "server_user", "port", "port_user", "port_usage", "port_forward_rule"];
 
 /// COPY 文本格式字段解码
 fn decode_copy_field(f: &str) -> Option<String> {
@@ -160,10 +172,18 @@ pub struct ImportStats {
 }
 
 pub fn import(c: &mut Connection, text: &str, force: bool) -> Result<ImportStats> {
-    let tables = parse_dump(text);
+    // 先完整检查备份，再动现有数据
+    let tables = parse_dump(text)?;
     let Some(users) = tables.get("user") else {
         bail!("备份文件中没有找到 user 表，请确认是旧版极光面板的 pg_dump 输出（纯文本格式）");
     };
+    let missing: Vec<&str> = REQUIRED_TABLES.into_iter().filter(|t| !tables.contains_key(*t)).collect();
+    if !missing.is_empty() {
+        bail!("备份文件不完整，缺少这些表：{}。请重新导出整个数据库", missing.join("、"));
+    }
+    if users.rows.is_empty() {
+        bail!("备份文件里没有任何用户，拒绝导入");
+    }
     let existing: i64 = c.query_row("SELECT count(*) FROM users", [], |r| r.get(0))?;
     if existing > 0 && !force {
         bail!("当前数据库已有 {existing} 个用户。如需覆盖导入，请加 --force（会清空现有数据）");
@@ -241,6 +261,8 @@ pub fn import(c: &mut Connection, text: &str, force: bool) -> Result<ImportStats
         st.server_users += 1;
     }
 
+    // 没有所属服务器的端口不导入，引用它们的数据也一并跳过
+    let mut port_ids = std::collections::HashSet::new();
     for r in rows("port") {
         if r.i("server_id").is_none() {
             continue;
@@ -249,10 +271,12 @@ pub fn import(c: &mut Connection, text: &str, force: bool) -> Result<ImportStats
             "INSERT INTO ports (id, server_id, num, external_num, config, notes, is_active) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![r.i("id"), r.i("server_id"), r.i("num"), r.i("external_num"), r.json("config"), r.s("notes"), r.b("is_active", true)],
         )?;
+        port_ids.extend(r.i("id"));
         st.ports += 1;
     }
+    let known = |r: &Row| r.i("port_id").is_some_and(|id| port_ids.contains(&id));
 
-    for r in rows("port_user") {
+    for r in rows("port_user").into_iter().filter(known) {
         tx.execute(
             "INSERT OR IGNORE INTO port_users (id, port_id, user_id, config) VALUES (?1, ?2, ?3, ?4)",
             params![r.i("id"), r.i("port_id"), r.i("user_id"), r.json("config")],
@@ -260,7 +284,7 @@ pub fn import(c: &mut Connection, text: &str, force: bool) -> Result<ImportStats
         st.port_users += 1;
     }
 
-    for r in rows("port_usage") {
+    for r in rows("port_usage").into_iter().filter(known) {
         tx.execute(
             "INSERT OR REPLACE INTO port_usage (port_id, download, upload, download_accumulate, upload_accumulate) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -274,7 +298,7 @@ pub fn import(c: &mut Connection, text: &str, force: bool) -> Result<ImportStats
         st.usages += 1;
     }
 
-    for r in rows("port_forward_rule") {
+    for r in rows("port_forward_rule").into_iter().filter(known) {
         // SQLAlchemy 的 Enum 列保存的是枚举名（如 IPTABLES / TINY_PORT_MAPPER）
         let method = r.s("method").unwrap_or_default().to_lowercase();
         if !crate::validate::METHODS.contains(&method.as_str()) {
@@ -316,6 +340,13 @@ COPY public.port (id, external_num, num, server_id, config, notes, is_active) FR
 5\t\\N\t8080\t3\t{}\t\\N\tt
 \\.
 
+COPY public.server_user (id, server_id, user_id, download, upload, notes, config) FROM stdin;
+1\t3\t2\t0\t0\t\\N\t{}
+\\.
+
+COPY public.port_user (id, port_id, user_id, config) FROM stdin;
+\\.
+
 COPY public.port_usage (id, port_id, download, upload, download_accumulate, upload_accumulate, download_checkpoint, upload_checkpoint) FROM stdin;
 1\t5\t100\t200\t10\t20\t0\t0
 \\.
@@ -350,5 +381,13 @@ COPY public.port_forward_rule (id, port_id, config, method, status, is_active) F
         // 已有数据时不加 --force 应拒绝
         assert!(db.call_sync(|c| import(c, DUMP, false)).is_err());
         assert!(db.call_sync(|c| import(c, DUMP, true)).is_ok());
+        // 残缺的备份即使加了 --force 也不能动现有数据
+        let truncated = &DUMP[..DUMP.find("IPTABLES").unwrap()];
+        let no_rules = &DUMP[..DUMP.find("COPY public.port_forward_rule").unwrap()];
+        let bad_columns = DUMP.replace("8080\t3\t", "8080\t");
+        for bad in [truncated, no_rules, bad_columns.as_str()] {
+            assert!(db.call_sync(|c| import(c, bad, true)).is_err());
+            assert_eq!(db.call_sync(|c| Ok(crate::db::list_servers(c, false)?.len())).unwrap(), 1);
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! 被控机工具（gost / realm / xray …）的目录、下载缓存与远端安装。
 //!
 //! 二进制与旧版 0.18.9 完全一致（同一文件、同一路径），面板首次需要时从下载源获取、
-//! 校验 SHA256 后缓存到 `<data>/tools/`，再通过 SSH 推送到被控机。被控机无需访问外网。
+//! 缓存到 `<data>/tools/`（不校验哈希），再通过 SSH 推送到被控机。被控机无需访问外网。
 
 use std::collections::HashMap;
 use std::path::PathBuf;

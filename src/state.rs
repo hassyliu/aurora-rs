@@ -1,6 +1,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
+use crate::auth::LoginGuard;
 use crate::config::Config;
 use crate::db::Db;
 use crate::events::Events;
@@ -24,6 +25,7 @@ pub struct Core {
 pub struct AppState {
     pub core: Core,
     pub worker: Worker,
+    pub login_guard: LoginGuard,
 }
 
 impl Deref for AppState {

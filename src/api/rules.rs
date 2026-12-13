@@ -10,7 +10,7 @@ use crate::db;
 use crate::error::{ApiResult, AppError};
 use crate::events::Event;
 use crate::state::AppState;
-use crate::validate::{METHODS, validate};
+use crate::validate::{METHODS, check_gost_tenant, validate};
 use crate::worker::Job;
 
 pub async fn get_rule(State(st): State<AppState>, CurrentUser(u): CurrentUser, Path((sid, pid)): Path<(i64, i64)>) -> ApiResult<Json<Value>> {
@@ -54,6 +54,9 @@ async fn save(st: &AppState, user: db::User, sid: i64, pid: i64, b: RuleBody, cr
             let mut raw = b.config.clone();
             let landing = super::landings::resolve_for_rule(c, &user, &method, &mut raw, existing.as_ref())?;
             let mut config = validate(&method, &raw, &port).map_err(AppError::bad_request)?;
+            if method == "gost" && !user.is_admin() {
+                check_gost_tenant(&config).map_err(AppError::bad_request)?;
+            }
             // 只有校验后仍使用 remote_address 的配置才记录落地引用（如 gost 自定义节点模式不使用）
             if let (Some(id), Some(m)) = (landing, config.as_object_mut()) {
                 if m.contains_key("remote_address") {
@@ -93,7 +96,10 @@ pub async fn remove(State(st): State<AppState>, CurrentUser(u): CurrentUser, Pat
         .call(move |c| {
             let p = port_for(c, &u, sid, pid)?;
             db::get_rule_by_port(c, pid)?.ok_or_else(|| AppError::not_found("该端口未设置功能"))?;
-            db::delete_rule(c, pid)?;
+            let tx = c.transaction()?;
+            db::delete_rule(&tx, pid)?;
+            db::add_remote_task(&tx, sid, p.num, db::TASK_CLEAN)?;
+            tx.commit()?;
             Ok(p)
         })
         .await?;
@@ -140,7 +146,12 @@ pub async fn delete_all(State(st): State<AppState>, AdminUser(u): AdminUser, Pat
         .call(move |c| {
             server_for(c, &u, sid)?;
             let rules = db::list_rules_for_server(c, sid)?;
-            c.execute("DELETE FROM forward_rules WHERE port_id IN (SELECT id FROM ports WHERE server_id = ?1)", [sid])?;
+            let tx = c.transaction()?;
+            tx.execute("DELETE FROM forward_rules WHERE port_id IN (SELECT id FROM ports WHERE server_id = ?1)", [sid])?;
+            for (p, _) in &rules {
+                db::add_remote_task(&tx, sid, p.num, db::TASK_CLEAN)?;
+            }
+            tx.commit()?;
             Ok(rules.into_iter().map(|(p, _)| p).collect::<Vec<_>>())
         })
         .await?;

@@ -132,6 +132,11 @@ fn main() -> Result<()> {
         }
         Command::Import { file, force } => {
             let text = std::fs::read_to_string(&file).with_context(|| format!("无法读取 {}", file.display()))?;
+            if force {
+                if let Some(p) = db.call_sync(|c| db::backup_before_overwrite(c, &cfg.db_path()))? {
+                    println!("现有数据已备份到 {}", p.display());
+                }
+            }
             let s = db.call_sync(|c| import::import(c, &text, force))?;
             println!(
                 "导入完成：用户 {}，服务器 {}，服务器用户 {}，端口 {}，端口用户 {}，用量 {}，规则 {}",
@@ -158,7 +163,7 @@ async fn serve(cfg: Config, db: Db) -> Result<()> {
     };
     let worker = worker::Worker::new(core.clone());
     worker.start_schedulers();
-    let state = AppState { core, worker };
+    let state = AppState { core, worker, login_guard: auth::LoginGuard::default() };
 
     let app = api::router()
         .fallback(web::serve)
@@ -173,6 +178,8 @@ async fn serve(cfg: Config, db: Db) -> Result<()> {
     if has_users == 0 {
         tracing::warn!("还没有任何用户，请先创建管理员：aurora create-admin --email <邮箱> --password <密码>");
     }
+    // 登录限速需要知道来源地址
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
     Ok(())
 }

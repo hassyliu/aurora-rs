@@ -157,15 +157,21 @@ pub fn gost_config(port: &Port, rule: &Rule) -> Value {
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_else(|| vec![format!(":{}", port.num)]);
-    // 有外部端口时，把节点中的外部端口替换为实际监听端口（与旧版一致，仅替换第一处）
+    let chain: Vec<String> = rule
+        .config
+        .get("ChainNodes")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    // 有外部端口时，把节点中的外部端口替换为实际监听端口
     let serve: Vec<String> = match port.external_num {
-        Some(ext) => serve.into_iter().map(|n| n.replacen(&format!(":{ext}"), &format!(":{}", port.num), 1)).collect(),
+        Some(ext) => serve.iter().map(|n| crate::validate::replace_gost_port(n, &chain, ext, port.num)).collect(),
         None => serve,
     };
     json!({
         "Retries": retries,
         "ServeNodes": serve,
-        "ChainNodes": rule.config.get("ChainNodes").cloned().unwrap_or_else(|| json!([])),
+        "ChainNodes": chain,
     })
 }
 

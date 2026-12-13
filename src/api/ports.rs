@@ -1,6 +1,6 @@
 use axum::Json;
 use axum::extract::{Path, State};
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -11,6 +11,7 @@ use crate::db::{self, Port};
 use crate::error::{ApiResult, AppError};
 use crate::events::Event;
 use crate::state::AppState;
+use crate::traffic;
 use crate::worker::Job;
 
 pub async fn list(State(st): State<AppState>, CurrentUser(u): CurrentUser, Path(sid): Path<i64>) -> ApiResult<Json<Value>> {
@@ -78,11 +79,14 @@ pub async fn create(State(st): State<AppState>, AdminUser(u): AdminUser, Path(si
                 params![sid, b.num, b.external_num, b.notes, cfg, b.is_active.unwrap_or(true)],
             )?;
             let p = db::get_port(c, c.last_insert_rowid())?.expect("inserted");
+            if has_tc {
+                db::add_remote_task(c, sid, p.num, db::TASK_TC)?;
+            }
             Ok(port_json(c, &p, true)?)
         })
         .await?;
     if has_tc {
-        st.worker.submit(sid, Job::Tc { port_id: v["id"].as_i64().unwrap_or(0) });
+        st.worker.submit(sid, Job::Tc { port_num: b.num });
     }
     st.events.send(Event::Ports { server_id: sid });
     Ok(Json(v))
@@ -143,7 +147,7 @@ pub async fn update(
         check_num(e, "外部端口")?;
     }
     let admin = u.is_admin();
-    let (v, tc_changed) = st
+    let (v, num, tc_changed, rule_status, actions) = st
         .db
         .call(move |c| {
             server_for(c, &u, sid)?;
@@ -152,7 +156,8 @@ pub async fn update(
             if let Some(n) = b.notes {
                 tx.execute("UPDATE ports SET notes = ?1 WHERE id = ?2", params![n, pid])?;
             }
-            let mut tc_changed = false;
+            let mut rule_status = None;
+            let mut actions = vec![];
             // 普通用户只能修改备注（与旧版 PortEditBase 一致）
             if admin {
                 if let Some(e) = b.external_num {
@@ -160,24 +165,69 @@ pub async fn update(
                 }
                 if let Some(a) = b.is_active {
                     tx.execute("UPDATE ports SET is_active = ?1 WHERE id = ?2", params![a, pid])?;
+                    // 停用要真的停掉转发，重新启用时再部署回来
+                    if a != old.is_active && db::get_rule_by_port(&tx, pid)?.is_some() {
+                        let status = if a { "pending" } else { "disabled" };
+                        db::set_rule_status(&tx, pid, status)?;
+                        if !a {
+                            db::add_remote_task(&tx, sid, old.num, db::TASK_CLEAN)?;
+                        }
+                        rule_status = Some(status);
+                    }
                 }
                 if let Some(cfg) = b.config {
-                    let cfg = clean_limits(&cfg);
-                    tc_changed = old.config.get("egress_limit") != cfg.get("egress_limit")
-                        || old.config.get("ingress_limit") != cfg.get("ingress_limit");
-                    tx.execute("UPDATE ports SET config = ?1 WHERE id = ?2", params![cfg, pid])?;
+                    tx.execute("UPDATE ports SET config = ?1 WHERE id = ?2", params![clean_limits(&cfg), pid])?;
+                    // 写入的是管理员设置的限速；仍处于到期 / 超额状态的话马上重新加上处罚限速
+                    actions = traffic::check_server_limits(&tx, sid)?;
                 }
             }
+            let p = db::get_port(&tx, pid)?.expect("exists");
+            let tc_changed = traffic::effective_limits(&old) != traffic::effective_limits(&p);
+            if tc_changed {
+                db::add_remote_task(&tx, sid, p.num, db::TASK_TC)?;
+            }
+            let v = port_json(&tx, &p, admin)?;
             tx.commit()?;
-            let p = db::get_port(c, pid)?.expect("exists");
-            Ok((port_json(c, &p, admin)?, tc_changed))
+            Ok((v, p.num, tc_changed, rule_status, actions))
         })
         .await?;
+    if let Some(status) = rule_status {
+        let job = if status == "pending" {
+            Job::ApplyRule { port_id: pid }
+        } else {
+            Job::CleanPort { port_num: num, update_traffic: true }
+        };
+        st.worker.submit(sid, job);
+        st.events.send(Event::Rule { server_id: sid, port_id: pid, status: status.into() });
+    }
+    st.worker.run_limit_actions(sid, actions);
     if tc_changed {
-        st.worker.submit(sid, Job::Tc { port_id: pid });
+        st.worker.submit(sid, Job::Tc { port_num: num });
     }
     st.events.send(Event::Ports { server_id: sid });
     Ok(Json(v))
+}
+
+/// 删除端口，并记下被控机上要做的清理（SSH 失败或面板重启后会继续重试）；返回端口上是否有规则
+fn delete_port(c: &Connection, p: &Port) -> anyhow::Result<bool> {
+    let had_rule = db::get_rule_by_port(c, p.id)?.is_some();
+    c.execute("DELETE FROM ports WHERE id = ?1", [p.id])?;
+    if had_rule {
+        db::add_remote_task(c, p.server_id, p.num, db::TASK_CLEAN)?;
+    }
+    if traffic::effective_limits(p) != [None, None] {
+        db::add_remote_task(c, p.server_id, p.num, db::TASK_TC)?;
+    }
+    Ok(had_rule)
+}
+
+fn submit_port_cleanup(st: &AppState, p: &Port, had_rule: bool) {
+    if had_rule {
+        st.worker.submit(p.server_id, Job::CleanPort { port_num: p.num, update_traffic: false });
+    }
+    if traffic::effective_limits(p) != [None, None] {
+        st.worker.submit(p.server_id, Job::Tc { port_num: p.num });
+    }
 }
 
 pub async fn remove(State(st): State<AppState>, AdminUser(u): AdminUser, Path((sid, pid)): Path<(i64, i64)>) -> ApiResult<Json<Value>> {
@@ -185,18 +235,14 @@ pub async fn remove(State(st): State<AppState>, AdminUser(u): AdminUser, Path((s
         .db
         .call(move |c| {
             server_for(c, &u, sid)?;
-            let p = port_for(c, &u, sid, pid)?;
-            let had_rule = db::get_rule_by_port(c, pid)?.is_some();
-            c.execute("DELETE FROM ports WHERE id = ?1", [pid])?;
+            let tx = c.transaction()?;
+            let p = port_for(&tx, &u, sid, pid)?;
+            let had_rule = delete_port(&tx, &p)?;
+            tx.commit()?;
             Ok((p, had_rule))
         })
         .await?;
-    if had_rule {
-        st.worker.submit(sid, Job::CleanPort { port_num: port.num, update_traffic: false });
-    }
-    if port.cfg_i64("egress_limit").is_some() || port.cfg_i64("ingress_limit").is_some() {
-        st.worker.submit(sid, Job::RemoveTc { port_num: port.num });
-    }
+    submit_port_cleanup(&st, &port, had_rule);
     st.events.send(Event::Ports { server_id: sid });
     st.events.send(Event::Users);
     Ok(Json(json!({ "ok": true })))
@@ -339,23 +385,15 @@ pub async fn remove_batch(State(st): State<AppState>, AdminUser(u): AdminUser, P
             let mut removed = Vec::with_capacity(b.port_ids.len());
             for pid in &b.port_ids {
                 let p = port_for(&tx, &u, sid, *pid)?;
-                let had_rule = db::get_rule_by_port(&tx, *pid)?.is_some();
+                let had_rule = delete_port(&tx, &p)?;
                 removed.push((p, had_rule));
-            }
-            for (p, _) in &removed {
-                tx.execute("DELETE FROM ports WHERE id = ?1", [p.id])?;
             }
             tx.commit()?;
             Ok(removed)
         })
         .await?;
     for (port, had_rule) in &removed {
-        if *had_rule {
-            st.worker.submit(sid, Job::CleanPort { port_num: port.num, update_traffic: false });
-        }
-        if port.cfg_i64("egress_limit").is_some() || port.cfg_i64("ingress_limit").is_some() {
-            st.worker.submit(sid, Job::RemoveTc { port_num: port.num });
-        }
+        submit_port_cleanup(&st, port, *had_rule);
     }
     st.events.send(Event::Ports { server_id: sid });
     st.events.send(Event::Users);

@@ -1,87 +1,53 @@
 #!/bin/bash
 
-# Get default interface
-DEBUG=1
+# 用法：tc.sh [-e=<出方向速率>] [-i=<入方向速率>] <端口>；不给速率表示取消该方向的限速
 SUDO=$(if [ $(id -u $whoami) -gt 0 ]; then echo "sudo "; fi)
-IFACE=$(ip route show | grep default | grep -Po '(?<=dev )(\w+)')
+# 多条默认路由时只取第一条（内核按优先级排序）
+IFACE=$(ip route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
 IFB=ifb0
-PORT=0
-PORT_ID=0
 EGRESS_SPEED=""
 INGRESS_SPEED=""
+# 任何一步失败都要反映到退出码，面板据此重试
+FAILED=0
 
-function check_tc {
-    [ $DEBUG -eq 1 ] && echo "Checking tc..."
-    if [[ $($SUDO tc qdisc | grep '^qdisc htb.*dev $IFACE root') ]]; then
-        $SUDO tc qdisc del root dev $IFACE
+function check_egress {
+    if [[ ! $($SUDO tc qdisc show dev $IFACE | grep '^qdisc htb 1:') ]]; then
+        $SUDO tc qdisc add dev $IFACE root handle 1: htb default 0 || FAILED=1
     fi
-    if [[ ! $($SUDO tc qdisc | grep '^qdisc htb 1:') ]]; then
-        $SUDO tc qdisc add dev $IFACE root handle 1: htb default 0
+}
+
+function check_ingress {
+    if ! ip link show $IFB > /dev/null 2>&1; then
+        $SUDO modprobe ifb numifbs=1
+        ip link show $IFB > /dev/null 2>&1 || $SUDO ip link add $IFB type ifb || FAILED=1
     fi
-    if [[ ! $(ip link show | grep $IFB) ]]; then
-	    $SUDO modprobe ifb numifbs=1
-    fi
-    $SUDO ip link set dev $IFB up
-    if [[ $($SUDO tc qdisc | grep '^qdisc htb.*dev $IFB root') ]]; then
-        $SUDO tc qdisc del root dev $IFACE
-    fi
-    if [[ ! $($SUDO tc qdisc | grep '^qdisc htb 2:') ]]; then
-	    $SUDO tc qdisc add dev $IFB root handle 2: htb default 0
+    $SUDO ip link set dev $IFB up || FAILED=1
+    if [[ ! $($SUDO tc qdisc show dev $IFB | grep '^qdisc htb 2:') ]]; then
+        $SUDO tc qdisc add dev $IFB root handle 2: htb default 0 || FAILED=1
     fi
     if [[ ! $($SUDO tc qdisc show dev $IFACE | grep '^qdisc ingress ffff:') ]]; then
-	    $SUDO tc qdisc add dev $IFACE handle ffff: ingress
+        $SUDO tc qdisc add dev $IFACE handle ffff: ingress || FAILED=1
     fi
     if [[ ! $($SUDO tc filter show dev $IFACE parent ffff:) ]]; then
-	    $SUDO tc filter add dev $IFACE parent ffff: protocol ip u32 match u32 0 0 action mirred egress redirect dev ifb0
+        $SUDO tc filter add dev $IFACE parent ffff: protocol ip u32 match u32 0 0 action mirred egress redirect dev $IFB || FAILED=1
     fi
 }
 
-function limit_egress {
-    [ $DEBUG -eq 1 ] && echo "Limiting egress to $EGRESS_SPEED..."
-
-    TCC="tc class add"
-    if [[ $($SUDO tc class show dev $IFACE | grep '^class htb 1:'"$PORT_ID") ]]; then
-        TCC="tc class change"
+# $1: 网卡；$2: 句柄号。匹配时编号后面必须有空格，否则 80 会命中 8080
+function remove_limit {
+    if [[ $($SUDO tc filter show dev $1 2>/dev/null | grep "^filter parent $2:.*pref $PORT ") ]]; then
+        $SUDO tc filter del dev $1 parent $2: prio $PORT || FAILED=1
     fi
-    $SUDO $TCC dev $IFACE parent 1: classid 1:$PORT_ID htb rate $EGRESS_SPEED ceil $EGRESS_SPEED
-
-    if [[ $($SUDO tc filter show dev $IFACE | grep '^filter parent 1:.*pref '"$PORT") ]]; then
-	$SUDO tc filter del dev $IFACE prio $PORT
-    fi
-    $SUDO tc filter add dev $IFACE parent 1: prio $PORT u32 match ip sport $PORT 0xffff flowid 1:$PORT_ID
-}
-function remove_egress_limit {
-    [ $DEBUG -eq 1 ] && echo "Removing egress limit..."
-    if [[ $($SUDO tc filter show dev $IFACE | grep '^filter parent 1:.*pref '"$PORT") ]]; then
-	    $SUDO tc filter del dev $IFACE prio $PORT
-    fi
-    if [[ $($SUDO tc class show dev $IFACE | grep '^class htb 1:'"$PORT_ID") ]]; then
-        $SUDO tc class del dev $IFACE classid 1:$PORT_ID
+    if [[ $($SUDO tc class show dev $1 2>/dev/null | grep "^class htb $2:$PORT_ID ") ]]; then
+        $SUDO tc class del dev $1 classid $2:$PORT_ID || FAILED=1
     fi
 }
 
-function limit_ingress {
-    [ $DEBUG -eq 1 ] && echo "Limiting ingress to $INGRESS_SPEED..."
-
-    TCC="tc class add"
-    if [[ $($SUDO tc class show dev $IFB | grep '^class htb 2:'"$PORT_ID") ]]; then
-        TCC="tc class change"
-    fi
-    $SUDO $TCC dev $IFB parent 2: classid 2:$PORT_ID htb rate $INGRESS_SPEED ceil $INGRESS_SPEED
-
-    if [[ $($SUDO tc filter show dev $IFB | grep '^filter parent 1:.*pref '"$PORT") ]]; then
-        $SUDO tc filter del dev $IFB prio $PORT
-    fi
-    $SUDO tc filter add dev $IFB parent 2: prio $PORT u32 match ip dport $PORT 0xffff flowid 2:$PORT_ID
-}
-function remove_ingress_limit {
-    [ $DEBUG -eq 1 ] && echo "Removing ingress limit..."
-    if [[ $($SUDO tc filter show dev $IFB | grep '^filter parent 2:.*pref '"$PORT") ]]; then
-	    $SUDO tc filter del dev $IFB prio $PORT
-    fi
-    if [[ $($SUDO tc class show dev $IFB | grep '^class htb 2:'"$PORT_ID") ]]; then
-        $SUDO tc class del dev $IFB classid 2:$PORT_ID
-    fi
+# $1: 网卡；$2: 句柄号；$3: 速率；$4: 匹配方向（sport / dport）
+function add_limit {
+    remove_limit $1 $2
+    $SUDO tc class add dev $1 parent $2: classid $2:$PORT_ID htb rate $3 ceil $3 || FAILED=1
+    $SUDO tc filter add dev $1 parent $2: prio $PORT u32 match ip $4 $PORT 0xffff flowid $2:$PORT_ID || FAILED=1
 }
 
 for i in "$@"
@@ -98,18 +64,21 @@ case $i in
 esac
 done
 
-[ -n $1 ] && PORT=$1 && PORT_ID=$(printf "%x" $PORT)
+PORT=$1
+[[ ! $PORT =~ ^[0-9]+$ ]] && echo "No PORT specified!" && exit 1
+[[ -z $IFACE ]] && echo "No default route interface found!" && exit 1
+PORT_ID=$(printf "%x" $PORT)
 
-[ -z $PORT ] && echo "No PORT specified!" && exit 1
-
-check_tc
 if [[ $EGRESS_SPEED ]]; then
-    limit_egress
+    check_egress
+    add_limit $IFACE 1 $EGRESS_SPEED sport
 else
-    remove_egress_limit
+    remove_limit $IFACE 1
 fi
 if [[ $INGRESS_SPEED ]]; then
-    limit_ingress
+    check_ingress
+    add_limit $IFB 2 $INGRESS_SPEED dport
 else
-    remove_ingress_limit
+    remove_limit $IFB 2
 fi
+exit $FAILED

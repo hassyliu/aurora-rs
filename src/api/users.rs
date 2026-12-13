@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::auth::user_json;
 use super::{double_option, email_ok};
-use crate::auth::{AdminUser, SuperUser, hash_password};
+use crate::auth::{AdminUser, SuperUser, hash_password_async};
 use crate::db::{self, User};
 use crate::error::{ApiResult, AppError};
 use crate::events::Event;
@@ -89,7 +89,7 @@ pub async fn create(State(st): State<AppState>, SuperUser(_): SuperUser, Json(b)
     if b.password.len() < 8 {
         return Err(AppError::bad_request("密码至少 8 位"));
     }
-    let hash = hash_password(&b.password)?;
+    let hash = hash_password_async(b.password.clone()).await?;
     let user = st
         .db
         .call(move |c| {
@@ -197,26 +197,33 @@ pub struct UserEdit {
     clear_rules: bool,
 }
 
-/// 清空用户的端口规则、用量与分配（旧版 clear_rules / remove_rule 的行为）
+/// 清空用户的端口规则、用量与分配（旧版 clear_rules / remove_rule 的行为）。
+/// 与其他用户共享的端口只取消分配：规则和用量还有别人在用
 async fn clear_user_rules(st: &AppState, user_id: i64) -> ApiResult<()> {
     let cleaned = st
         .db
         .call(move |c| {
-            let mut stmt = c.prepare(
-                "SELECT p.id, p.server_id, p.num FROM port_users pu JOIN ports p ON p.id = pu.port_id WHERE pu.user_id = ?1",
-            )?;
-            let ports: Vec<(i64, i64, i64)> =
-                stmt.query_map([user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            let tx = c.transaction()?;
+            let ports: Vec<(i64, i64, i64)> = tx
+                .prepare(
+                    "SELECT p.id, p.server_id, p.num FROM port_users pu JOIN ports p ON p.id = pu.port_id
+                     WHERE pu.user_id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM port_users o WHERE o.port_id = pu.port_id AND o.user_id <> ?1)",
+                )?
+                .query_map([user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
             let mut to_clean = Vec::new();
             for (pid, sid, num) in ports {
-                db::save_usage(c, &db::PortUsage { port_id: pid, ..Default::default() })?;
-                if db::get_rule_by_port(c, pid)?.is_some() {
-                    db::delete_rule(c, pid)?;
+                db::zero_usage(&tx, pid)?;
+                if db::get_rule_by_port(&tx, pid)?.is_some() {
+                    db::delete_rule(&tx, pid)?;
+                    db::add_remote_task(&tx, sid, num, db::TASK_CLEAN)?;
                     to_clean.push((sid, num));
                 }
             }
-            c.execute("DELETE FROM port_users WHERE user_id = ?1", [user_id])?;
-            c.execute("DELETE FROM server_users WHERE user_id = ?1", [user_id])?;
+            tx.execute("DELETE FROM port_users WHERE user_id = ?1", [user_id])?;
+            tx.execute("DELETE FROM server_users WHERE user_id = ?1", [user_id])?;
+            tx.commit()?;
             Ok(to_clean)
         })
         .await?;
@@ -238,7 +245,7 @@ pub async fn update(State(st): State<AppState>, SuperUser(me): SuperUser, Path(i
     }
     let hash = match b.password.as_deref().filter(|p| !p.is_empty()) {
         Some(p) if p.len() < 8 => return Err(AppError::bad_request("密码至少 8 位")),
-        Some(p) => Some(hash_password(p)?),
+        Some(p) => Some(hash_password_async(p.to_string()).await?),
         None => None,
     };
     if b.clear_rules {
@@ -250,6 +257,9 @@ pub async fn update(State(st): State<AppState>, SuperUser(me): SuperUser, Path(i
             db::get_user(c, id)?.ok_or_else(|| AppError::not_found("用户不存在"))?;
             let tx = c.transaction()?;
             if let Some(v) = b.email {
+                if db::email_taken(&tx, &v, Some(id))? {
+                    return Err(AppError::conflict("该邮箱已被其他用户使用").into());
+                }
                 tx.execute("UPDATE users SET email = ?1 WHERE id = ?2", params![v.trim(), id])?;
             }
             for (col, val) in [("is_active", b.is_active), ("is_ops", b.is_ops), ("is_superuser", b.is_superuser)] {

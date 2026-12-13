@@ -10,11 +10,13 @@ REMOTE_PORT=65536
 
 check_system () {
     source '/etc/os-release'
-    if [[ $ID == "centos" ]]; then
+    # 按 ID 与 ID_LIKE 识别，Rocky / Alma / RHEL 等与 CentOS 走同一分支，否则重启后规则不会恢复
+    local like=" $ID $ID_LIKE "
+    if [[ $like == *" centos "* || $like == *" rhel "* || $like == *" fedora "* ]]; then
         OS_FAMILY="centos"
         UPDATE="$SUDO yum makecache -y"
         INSTALL="$SUDO yum install -y"
-    elif [[ $ID == "debian" || $ID == "ubuntu" ]]; then
+    elif [[ $like == *" debian "* || $like == *" ubuntu "* ]]; then
         OS_FAMILY="debian"
         UPDATE="$SUDO apt update -y"
         INSTALL="$SUDO apt install -y --no-install-recommends"
@@ -55,11 +57,15 @@ install_ip () {
     fi
 }
 
-get_ips () {
-    install_ip
-    IFACE=$(ip route show | grep default | grep metric | awk -F 'dev ' '{print $2}' | awk '{print $1}')
-    INET=$(ip address show $IFACE scope global |  awk '/inet / {split($2,var,"/"); print var[1]}')
-    INET=$(echo $INET | xargs -n 1 | grep -Eo "^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$" | sort -u)
+# 本机所有全局 IPv4 地址
+local_ips () {
+    ip -4 -o address show scope global | awk '{split($4, a, "/"); print a[1]}' | sort -u
+}
+
+# 访问某个目标时内核会使用的源地址。不能自己从网卡列表里猜：
+# 装了 docker 的机器上会猜成 172.17.0.1，转发就不通了
+snat_ip () {
+    ip -4 route get "$1" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}'
 }
 
 delete_service () {
@@ -68,13 +74,6 @@ delete_service () {
         systemctl is-active --quiet $SERVICE > /dev/null 2>&1 && $SUDO systemctl stop $SERVICE
         systemctl is-enabled --quiet $SERVICE > /dev/null 2>&1 && $SUDO systemctl disable $SERVICE
     fi
-}
-
-disable_firewall () {
-    # centos firewall
-    delete_service firewalld.service
-    # debian / ubuntu firewall
-    delete_service ufw.service
 }
 
 check_ipt_restore_file () {
@@ -264,12 +263,9 @@ set_forward () {
 }
 
 forward4 () {
-    [[ -z $INET ]] && echo "No valid interface ipv4 addresses found" && exit 1
     if [[ $TYPE == "ALL" || $TYPE == "TCP" ]]
     then
-        for SNATIP in $INET; do
-            $SUDO iptables -t nat -A POSTROUTING -d $REMOTE_IP -p tcp --dport $REMOTE_PORT -j SNAT --to-source $SNATIP -m comment --comment "BACKWARD $LOCAL_PORT->$REMOTE_IP:$REMOTE_PORT"
-        done
+        $SUDO iptables -t nat -A POSTROUTING -d $REMOTE_IP -p tcp --dport $REMOTE_PORT -j SNAT --to-source $INET -m comment --comment "BACKWARD $LOCAL_PORT->$REMOTE_IP:$REMOTE_PORT"
         $SUDO iptables -t nat -A PREROUTING -p tcp --dport $LOCAL_PORT -j DNAT --to-destination $REMOTE_IP:$REMOTE_PORT  -m comment --comment "FORWARD $LOCAL_PORT->$REMOTE_IP:$REMOTE_PORT"
         # for ipt port traffic monitor
         $SUDO iptables -I FORWARD -p tcp -d $REMOTE_IP --dport $REMOTE_PORT -j ACCEPT -m comment --comment "UPLOAD $LOCAL_PORT->$REMOTE_IP:$REMOTE_PORT"
@@ -277,9 +273,7 @@ forward4 () {
     fi
     if [[ $TYPE == "ALL" || $TYPE == "UDP" ]]
     then
-        for SNATIP in $INET; do
-            $SUDO iptables -t nat -A POSTROUTING -d $REMOTE_IP -p udp --dport $REMOTE_PORT -j SNAT --to-source $SNATIP -m comment --comment "BACKWARD $LOCAL_PORT->$REMOTE_IP:$REMOTE_PORT"
-        done
+        $SUDO iptables -t nat -A POSTROUTING -d $REMOTE_IP -p udp --dport $REMOTE_PORT -j SNAT --to-source $INET -m comment --comment "BACKWARD $LOCAL_PORT->$REMOTE_IP:$REMOTE_PORT"
         $SUDO iptables -t nat -A PREROUTING -p udp --dport $LOCAL_PORT -j DNAT --to-destination $REMOTE_IP:$REMOTE_PORT  -m comment --comment "FORWARD $LOCAL_PORT->$REMOTE_IP:$REMOTE_PORT"
         # for ipt port traffic monitor
         $SUDO iptables -I FORWARD -p udp -d $REMOTE_IP --dport $REMOTE_PORT -j ACCEPT -m comment --comment "UPLOAD-UDP $LOCAL_PORT->$REMOTE_IP:$REMOTE_PORT"
@@ -335,15 +329,22 @@ monitor () {
     save_iptables
 }
 
+# 注释形如 "UPLOAD 443->..."。端口号前必须带空格并按固定字符串匹配：
+# 只用 "443->" 会同时命中 8443、14443，把别的端口的规则一起列出、删除
+port_rules () {
+    grep -F -- " $LOCAL_PORT->"
+}
+
 list () {
-    COMMENT="$LOCAL_PORT->"
-    $SUDO iptables -nxvL | grep $COMMENT
-    $SUDO iptables -t nat -nxvL | grep $COMMENT
-    $SUDO ip6tables -nxvL | grep $COMMENT
-    $SUDO ip6tables -t nat -nxvL | grep $COMMENT
+    $SUDO iptables -nxvL | port_rules
+    $SUDO iptables -t nat -nxvL | port_rules
+    $SUDO ip6tables -nxvL | port_rules
+    $SUDO ip6tables -t nat -nxvL | port_rules
 }
 
 list_all () {
+    # 读不到规则时必须报错：空结果会被面板当成“计数规则全丢了”
+    $SUDO iptables -nxvL > /dev/null || { echo "Failed to read iptables rules" >&2; exit 1; }
     $SUDO iptables -nxvL INPUT | grep '\/\*.*\*\/$'
     $SUDO iptables -nxvL FORWARD | grep '\/\*.*\*\/$'
     $SUDO iptables -nxvL OUTPUT | grep '\/\*.*\*\/$'
@@ -362,47 +363,46 @@ list_all_services () {
 }
 
 reset () {
-   COMMENT="$LOCAL_PORT->"
-   $SUDO iptables -L INPUT --line-numbers | grep $COMMENT | awk '{print $1}' | xargs -I{} $SUDO iptables -Z INPUT {}
-   $SUDO iptables -L OUTPUT --line-numbers | grep $COMMENT | awk '{print $1}' | xargs -I{} $SUDO iptables -Z OUTPUT {}
-   $SUDO iptables -L FORWARD --line-numbers | grep $COMMENT | awk '{print $1}' | xargs -I{} $SUDO iptables -Z FORWARD {}
+    for IPT in iptables ip6tables; do
+        for CHAIN in INPUT OUTPUT FORWARD; do
+            $SUDO $IPT -nL $CHAIN --line-numbers | port_rules | awk '{print $1}' | xargs -I{} $SUDO $IPT -Z $CHAIN {}
+        done
+    done
+}
+
+delete_from () {
+    # $1: iptables / ip6tables；$2: 表
+    while [[ -n "$($SUDO $1 -t $2 -S | port_rules)" ]]
+    do
+        $SUDO $1 -t $2 -S | port_rules | awk -v CMD="$SUDO$1 -t $2 -D " '{$1=""; system(CMD $0)}'
+    done
 }
 
 delete () {
-    COMMENT="$LOCAL_PORT->"
-    while [[ ! -z "$($SUDO iptables -S | grep $COMMENT)" ]]
-    do
-        $SUDO iptables -S | grep $COMMENT | awk -v SUDO="$SUDO" '{$1="";$COMMEND=SUDO" iptables -D "$0; system($COMMEND)}'
-    done
-    while [[ ! -z "$($SUDO ip6tables -S | grep $COMMENT)" ]]
-    do
-        $SUDO ip6tables -S | grep $COMMENT | awk -v SUDO="$SUDO" '{$1="";$COMMEND=SUDO" ip6tables -D "$0; system($COMMEND)}'
-    done
-    while [[ ! -z "$($SUDO iptables -t nat -S | grep $COMMENT)" ]]
-    do
-        $SUDO iptables -t nat -S | grep $COMMENT | awk -v SUDO="$SUDO" '{$1="";$COMMEND=SUDO" iptables -t nat -D "$0; system($COMMEND)}'
-    done
-    while [[ ! -z "$($SUDO ip6tables -t nat -S | grep $COMMENT)" ]]
-    do
-        $SUDO ip6tables -t nat -S | grep $COMMENT | awk -v SUDO="$SUDO" '{$1="";$COMMEND=SUDO" ip6tables -t nat -D "$0; system($COMMEND)}'
-    done
+    # 读不到规则时 -S 的输出为空，会被当成“已经删干净”，所以先确认能读
+    $SUDO iptables -S > /dev/null || { echo "Failed to read iptables rules" >&2; exit 1; }
+    delete_from iptables filter
+    delete_from ip6tables filter
+    delete_from iptables nat
+    delete_from ip6tables nat
     save_iptables
 }
 
+# 定时任务：本机 IP 变化后更新 SNAT 规则。原地址仍在本机上就不动
 check () {
-    [[ -z $INET ]] && echo "No valid interface ipv4 addresses found" && exit 1
-    # snat update only support one ip for now.
-    [[ $(echo $INET | awk '{print NF}') -gt 1 ]] && return 0
-    SNAT_RULES=$(iptables -t nat -nL POSTROUTING --line-number | grep -E "BACKWARD [[:digit:]]+->" | awk '{ printf("%s:%s:%s:%s\n", $11,$13,$1,$3); }')
+    LOCAL_IPS=$(local_ips)
+    [[ -z $LOCAL_IPS ]] && echo "No valid interface ipv4 addresses found" && exit 1
+    SNAT_RULES=$($SUDO iptables -t nat -nL POSTROUTING --line-number | grep -E "BACKWARD [[:digit:]]+->" | awk '{ printf("%s:%s:%s:%s\n", $11,$13,$1,$3); }')
     for SNAT_RULE in $SNAT_RULES; do
         OUTIP=$(echo $SNAT_RULE | awk -F : '{print $4}')
-        if [[ -n $OUTIP && $INET != $OUTIP ]]; then
+        if [[ -n $OUTIP ]] && ! grep -qxF -- "$OUTIP" <<< "$LOCAL_IPS"; then
             LOCAL_PORT=$(echo $SNAT_RULE | awk -F '->' '{print $1}')
             REMOTE_IP=$(echo $SNAT_RULE | awk -F '->|:' '{print $2}')
             REMOTE_PORT=$(echo $SNAT_RULE | awk -F '->|:| ' '{print $3}')
             IPT_NUM=$(echo $SNAT_RULE | awk -F '->|:| ' '{print $6}')
             TYPE=$(echo $SNAT_RULE | awk -F '->|:| ' '{print $7}')
-            if [[ -n $LOCAL_PORT && -n $REMOTE_IP && -n $REMOTE_PORT && -n $IPT_NUM && -n $TYPE ]]; then
+            INET=$(snat_ip "$REMOTE_IP")
+            if [[ -n $INET && -n $LOCAL_PORT && -n $REMOTE_IP && -n $REMOTE_PORT && -n $IPT_NUM && -n $TYPE ]]; then
                 $SUDO iptables -t nat -R POSTROUTING $IPT_NUM -d $REMOTE_IP -p $TYPE --dport $REMOTE_PORT -j SNAT --to-source $INET -m comment --comment "BACKWARD $LOCAL_PORT->$REMOTE_IP:$REMOTE_PORT"
             fi
         fi
@@ -446,16 +446,21 @@ echo "Unknow remote port for operation $OPERATION" && exit 1
 check_system
 install_iptables
 install_ip6tables
-disable_firewall
 check_ipt_service
 check_ipt6_service
 check_ipt_timer
 if [[ $OPERATION == "forward" ]]; then
+    # 先确认能拿到源地址再动现有规则（list 的计数会被面板累加，此后失败会重复计数）
+    if [[ $IP_VERSION == "4" ]]; then
+        install_ip
+        INET=$(snat_ip "$REMOTE_IP")
+        [[ -z $INET ]] && INET=$(local_ips | head -n 1)
+        [[ -z $INET ]] && echo "No valid interface ipv4 addresses found" && exit 1
+    fi
     # for ipt/app -> ipt traffic get
     list
     delete
     delete_service
-    get_ips
     forward
 # for app port traffic monitor
 elif [[ $OPERATION == "monitor" ]]; then
@@ -473,12 +478,17 @@ elif [[ $OPERATION == "list_rules" ]]; then
     list_all_services
 elif [[ $OPERATION == "delete_service" ]]; then
     delete_service
+    # 没停掉就报错，由面板稍后重试
+    if [[ $IS_SYSTEMD -eq 1 ]] && systemctl is-active --quiet "aurora@${LOCAL_PORT}.service"; then
+        echo "aurora@${LOCAL_PORT}.service is still running" >&2
+        exit 1
+    fi
 elif [[ $OPERATION == "delete" ]]; then
     delete
 elif [[ $OPERATION == "reset" ]]; then
     reset
 elif [ $OPERATION == "check" ]; then
-    get_ips
+    install_ip
     check
 else
     echo "Unrecognized command: $OPERATION"

@@ -36,6 +36,17 @@ location / {
 }
 ```
 
+登录失败按来源地址限速（10 分钟内 20 次）。面板在反代后面时取 `X-Forwarded-For` 的最后一个地址，所以反代必须像上面那样设置这个请求头，否则所有人会共用反代自己的地址。
+
+## 升级到 1.1.0 之后的版本
+
+- 升级前先备份数据目录（`/opt/aurora/data`）。数据库结构会自动升级，升级后不能再用旧版本打开
+- 所有用户需要重新登录一次
+- 面板启动后会自动把新脚本同步到所有被控机。被旧脚本误删的流量统计规则会在下一次流量统计时（默认 10 分钟内）自动补上
+- 面板不再关闭被控机的 firewalld / ufw。旧版已经关掉的不会自动打开
+- 停用端口会真正停止转发。升级前就已停用、但仍在运行的转发，要重新启用再停用一次（或重新部署）才会停
+- 升级前已被到期 / 超额动作改掉的限速，原来的值没有保存，需要手动改回
+
 ## 常用参数（启动参数或环境变量）
 
 | 参数 | 环境变量 | 默认 |
@@ -55,7 +66,7 @@ location / {
 
 ```bash
 aurora --data-dir /opt/aurora/data reset-password --email you@example.com --password '新密码'
-aurora --data-dir /opt/aurora/data import dump.sql [--force]   # 从旧版 pg_dump 导入
+aurora --data-dir /opt/aurora/data import dump.sql [--force]   # 从旧版 pg_dump 导入；--force 会清空现有数据，清空前自动备份到数据目录
 ```
 
 ## 从旧版（docker-compose）迁移

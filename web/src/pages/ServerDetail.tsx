@@ -163,12 +163,14 @@ function ServerHeader({ s }: { s: Server }) {
         }
         actions={
           <>
-            <Button
-              onClick={() => connect.mutate()}
-              loading={connect.isPending}
-            >
-              <IconRefresh /> 重新连接
-            </Button>
+            {me.isAdmin && (
+              <Button
+                onClick={() => connect.mutate()}
+                loading={connect.isPending}
+              >
+                <IconRefresh /> 重新连接
+              </Button>
+            )}
             {me.isAdmin && (
               <Menu
                 trigger={(t) => (
@@ -560,13 +562,18 @@ function PortRow({
           ) : null}
         </span>
         {(expired ||
+          p.throttle ||
           p.config?.egress_limit ||
           p.config?.ingress_limit ||
           (admin && userCount > 0)) && (
           <span className="flex gap-1">
             {expired && <Badge tone="bad">已到期</Badge>}
-            {(p.config?.egress_limit || p.config?.ingress_limit) && (
-              <Badge>限速</Badge>
+            {p.throttle ? (
+              <Badge tone="bad">已降速</Badge>
+            ) : (
+              (p.config?.egress_limit || p.config?.ingress_limit) && (
+                <Badge>限速</Badge>
+              )
             )}
             {admin && userCount > 0 && (
               <Badge
@@ -961,6 +968,15 @@ function SettingsTab({ s }: { s: Server }) {
       invalidate: [["server", s.id], ["servers"]],
     },
   );
+  const firewallOff = s.config?.disable_firewall === true;
+  const saveFirewall = useAction(
+    (v: boolean) =>
+      api.put(`/servers/${s.id}/config`, { disable_firewall: v }),
+    {
+      ok: "已保存",
+      invalidate: [["server", s.id], ["servers"]],
+    },
+  );
   const resetKey = useAction(
     () => api.put(`/servers/${s.id}`, { reset_host_key: true }),
     {
@@ -999,6 +1015,35 @@ function SettingsTab({ s }: { s: Server }) {
               label={METHOD_INFO[m].label}
             />
           ))}
+        </div>
+      </Panel>
+      <Panel
+        title="系统防火墙"
+        desc="面板默认不改动服务器自带的防火墙。"
+      >
+        <div className="stack">
+          <Switch
+            checked={firewallOff}
+            onChange={async (v) => {
+              if (
+                v &&
+                !(await confirm({
+                  title: `关闭 ${s.name} 的系统防火墙？`,
+                  body: "会停止并禁用 firewalld / ufw，服务器上原来被它拦住的端口会直接暴露到公网。之后关掉这个开关不会自动恢复防火墙。",
+                  confirm: "关闭防火墙",
+                  danger: true,
+                }))
+              )
+                return;
+              saveFirewall.mutate(v);
+            }}
+            label="由面板关闭系统防火墙"
+          />
+          {sys.firewall && !firewallOff && (
+            <div className="note-box">
+              检测到 {sys.firewall} 正在运行。转发不通时，请先在防火墙里放行转发用到的端口。
+            </div>
+          )}
         </div>
       </Panel>
       <Panel title="服务器信息">

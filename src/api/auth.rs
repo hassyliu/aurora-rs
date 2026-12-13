@@ -1,12 +1,13 @@
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 
 use super::email_ok;
-use crate::auth::{CurrentUser, hash_password, issue_token, verify_password};
+use crate::auth::{CurrentUser, client_ip, hash_password_async, issue_token, verify_password_async};
 use crate::db;
 use crate::error::{ApiResult, AppError};
 use crate::state::AppState;
@@ -36,11 +37,32 @@ fn parse_login(headers: &HeaderMap, body: &Bytes) -> Result<LoginBody, AppError>
     serde_json::from_slice(body).map_err(|_| AppError::bad_request("请求格式错误"))
 }
 
-pub async fn login(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult<Json<Value>> {
+/// 账号不存在时拿来比对的哈希：让响应时间与密码错误时一致，不暴露邮箱是否注册过
+async fn dummy_hash() -> ApiResult<String> {
+    static HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    Ok(HASH.get_or_try_init(|| hash_password_async("no-such-user".into())).await?.clone())
+}
+
+pub async fn login(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let ip = client_ip(peer.ip(), &headers);
+    if st.login_guard.blocked(ip) {
+        return Err(AppError::too_many("登录失败次数过多，请 10 分钟后再试"));
+    }
     let b = parse_login(&headers, &body)?;
     let email = b.username.trim().to_string();
     let user = st.db.call(move |c| db::get_user_by_email(c, &email)).await?;
-    let Some(user) = user.filter(|u| verify_password(&b.password, &u.hashed_password)) else {
+    let hash = match &user {
+        Some(u) => u.hashed_password.clone(),
+        None => dummy_hash().await?,
+    };
+    let ok = verify_password_async(b.password, hash).await?;
+    let Some(user) = user.filter(|_| ok) else {
+        st.login_guard.failed(ip);
         return Err(AppError::unauthorized("邮箱或密码错误"));
     };
     if !user.is_active {
@@ -63,7 +85,7 @@ pub async fn signup(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
     if b.password.len() < 8 {
         return Err(AppError::bad_request("密码至少 8 位"));
     }
-    let hash = hash_password(&b.password)?;
+    let hash = hash_password_async(b.password).await?;
     let user = st
         .db
         .call(move |c| {
@@ -113,13 +135,13 @@ pub async fn update_me(State(st): State<AppState>, CurrentUser(u): CurrentUser, 
         if prev.is_empty() {
             return Err(AppError::bad_request("请输入当前密码"));
         }
-        if !verify_password(&prev, &u.hashed_password) {
+        if !verify_password_async(prev, u.hashed_password.clone()).await? {
             return Err(AppError::bad_request("当前密码不正确"));
         }
         if np.len() < 8 {
             return Err(AppError::bad_request("新密码至少 8 位"));
         }
-        new_hash = Some(hash_password(&np)?);
+        new_hash = Some(hash_password_async(np).await?);
     }
     if let Some(e) = &b.email {
         if !email_ok(e) {
@@ -127,10 +149,14 @@ pub async fn update_me(State(st): State<AppState>, CurrentUser(u): CurrentUser, 
         }
     }
     let id = u.id;
+    let pw_changed = new_hash.is_some();
     let user = st
         .db
         .call(move |c| {
             if let Some(e) = b.email {
+                if db::email_taken(c, &e, Some(id))? {
+                    return Err(AppError::conflict("该邮箱已被使用").into());
+                }
                 c.execute("UPDATE users SET email = ?1 WHERE id = ?2", rusqlite::params![e.trim(), id])?;
             }
             if let Some(v) = b.first_name {
@@ -145,5 +171,10 @@ pub async fn update_me(State(st): State<AppState>, CurrentUser(u): CurrentUser, 
             Ok(db::get_user(c, id)?.expect("exists"))
         })
         .await?;
-    Ok(Json(user_json(&user)))
+    let mut v = user_json(&user);
+    if pw_changed {
+        // 改密码后旧令牌全部失效（其他设备会退出登录），给当前页面换一个新的
+        v["access_token"] = json!(issue_token(st.cfg.secret(), &user));
+    }
+    Ok(Json(v))
 }

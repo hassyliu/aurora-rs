@@ -67,6 +67,8 @@ export interface SystemFacts {
   distribution_release?: string;
   kernel?: string;
   systemd?: boolean;
+  /** 正在运行的系统防火墙：firewalld / ufw，没有则为空 */
+  firewall?: string;
   msg?: string;
 }
 
@@ -97,7 +99,8 @@ export interface Server {
   live: Live;
 }
 
-export type RuleStatus = "pending" | "applying" | "active" | "failed";
+/** disabled：端口已停用，转发已停止但配置保留 */
+export type RuleStatus = "pending" | "applying" | "active" | "failed" | "disabled";
 
 export interface Rule {
   id: number;
@@ -126,6 +129,8 @@ export interface Port {
   external_num: number | null;
   notes: string | null;
   config: Limits;
+  /** 因到期 / 超额被临时限速时的实际限速，平时为 null */
+  throttle?: Pick<Limits, "egress_limit" | "ingress_limit"> | null;
   is_active: boolean;
   usage: Usage;
   rule: Rule | null;

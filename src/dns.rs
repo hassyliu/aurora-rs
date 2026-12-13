@@ -25,35 +25,44 @@ pub fn unbracket(addr: &str) -> &str {
 }
 
 pub async fn resolve(hostname: &str, custom_dns: Option<&str>) -> Option<String> {
+    resolve_all(hostname, custom_dns).await.into_iter().next()
+}
+
+/// 解析出全部地址（取第一个有结果的来源），首选地址排在最前
+pub async fn resolve_all(hostname: &str, custom_dns: Option<&str>) -> Vec<String> {
     let host = unbracket(hostname).trim().to_string();
     if host.is_empty() {
-        return None;
+        return vec![];
     }
     if is_ip(&host) {
-        return Some(host);
+        return vec![host];
     }
     if let Some(server) = custom_dns {
-        if let Some(ip) = udp_query_a(&host, server).await {
-            return Some(ip);
+        let ips = udp_query_a(&host, server).await.unwrap_or_default();
+        if !ips.is_empty() {
+            return ips;
         }
     }
     for provider in ["cloudflare", "aliyun"] {
-        if let Some(ip) = doh(&host, provider, "A").await {
-            return Some(ip);
+        let ips = doh(&host, provider, "A").await;
+        if !ips.is_empty() {
+            return ips;
         }
     }
     if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), 0)).await {
-        let addrs: Vec<SocketAddr> = addrs.collect();
-        if let Some(a) = addrs.iter().find(|a| a.is_ipv4()).or(addrs.first()) {
-            return Some(a.ip().to_string());
+        let (v4, v6): (Vec<SocketAddr>, Vec<SocketAddr>) = addrs.partition(|a| a.is_ipv4());
+        let pick = if v4.is_empty() { v6 } else { v4 };
+        if !pick.is_empty() {
+            return pick.iter().map(|a| a.ip().to_string()).collect();
         }
     }
     for provider in ["cloudflare", "aliyun"] {
-        if let Some(ip) = doh(&host, provider, "AAAA").await {
-            return Some(ip);
+        let ips = doh(&host, provider, "AAAA").await;
+        if !ips.is_empty() {
+            return ips;
         }
     }
-    None
+    vec![]
 }
 
 #[derive(Deserialize)]
@@ -69,7 +78,7 @@ struct DohAnswer {
     data: String,
 }
 
-async fn doh(host: &str, provider: &str, rtype: &str) -> Option<String> {
+async fn doh(host: &str, provider: &str, rtype: &str) -> Vec<String> {
     let base = match provider {
         "cloudflare" => "https://cloudflare-dns.com/dns-query",
         _ => "https://dns.alidns.com/resolve",
@@ -81,17 +90,17 @@ async fn doh(host: &str, provider: &str, rtype: &str) -> Option<String> {
             ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(3))).build().into();
         let mut resp = agent.get(&url).header("accept", "application/dns-json").call().ok()?;
         let body: DohResp = resp.body_mut().read_json().ok()?;
-        // 取最后一条匹配类型的记录（与旧版取 Answer[-1] 一致，跳过 CNAME）
-        body.answer.into_iter().filter(|a| a.rtype == want).last().map(|a| a.data)
+        // 只要匹配类型的记录（跳过 CNAME）；倒序使首选地址与旧版取 Answer[-1] 一致
+        Some(body.answer.into_iter().rev().filter(|a| a.rtype == want && is_ip(&a.data)).map(|a| a.data).collect::<Vec<_>>())
     })
     .await
     .ok()
     .flatten()
-    .filter(|ip| is_ip(ip))
+    .unwrap_or_default()
 }
 
 /// 最小实现的 DNS A 记录 UDP 查询
-async fn udp_query_a(host: &str, server: &str) -> Option<String> {
+async fn udp_query_a(host: &str, server: &str) -> Option<Vec<String>> {
     let server = server.trim();
     let addr: SocketAddr = server
         .parse()
@@ -117,7 +126,8 @@ async fn udp_query_a(host: &str, server: &str) -> Option<String> {
     parse_a_response(&buf[..n], id)
 }
 
-fn parse_a_response(buf: &[u8], id: u16) -> Option<String> {
+fn parse_a_response(buf: &[u8], id: u16) -> Option<Vec<String>> {
+    let mut out = Vec::new();
     if buf.len() < 12 || u16::from_be_bytes([buf[0], buf[1]]) != id {
         return None;
     }
@@ -139,11 +149,11 @@ fn parse_a_response(buf: &[u8], id: u16) -> Option<String> {
             return None;
         }
         if rtype == 1 && rdlen == 4 {
-            return Some(Ipv4Addr::new(buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]).to_string());
+            out.push(Ipv4Addr::new(buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]).to_string());
         }
         pos += rdlen;
     }
-    None
+    Some(out)
 }
 
 fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
@@ -179,7 +189,7 @@ mod tests {
         let mut r = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
         r.extend_from_slice(&[1, b'a', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1]);
         r.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
-        assert_eq!(parse_a_response(&r, 0x1234).as_deref(), Some("1.2.3.4"));
+        assert_eq!(parse_a_response(&r, 0x1234), Some(vec!["1.2.3.4".to_string()]));
         assert_eq!(parse_a_response(&r, 0x9999), None);
     }
 }

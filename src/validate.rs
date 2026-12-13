@@ -323,7 +323,7 @@ pub fn validate(method: &str, config: &Value, port: &Port) -> R<Value> {
             let chain = node_list(&c, "ChainNodes")?;
             let serve = serve.iter().map(|n| normalize_gost_node(&check_text(n, "节点")?)).collect::<R<Vec<_>>>()?;
             let chain = chain.iter().map(|n| normalize_gost_node(&check_text(n, "节点")?)).collect::<R<Vec<_>>>()?;
-            verify_gost_serve_nodes(port, &serve)?;
+            verify_gost_serve_nodes(port, &serve, &chain)?;
             json!({ "Retries": retries, "ServeNodes": serve, "ChainNodes": chain })
         }
         "iperf" => {
@@ -501,10 +501,89 @@ fn check_gost_query(node: &str, rest: &str) -> R<()> {
     Ok(())
 }
 
+/// 按 gost 2.11.2 ParseNode 的规则拆出（协议，传输）；scheme 超过两段时 gost 两者都不认，退回 tcp 监听
+fn gost_scheme(scheme: &str) -> (String, String) {
+    let s = scheme.to_ascii_lowercase();
+    let parts: Vec<&str> = s.split('+').collect();
+    match parts[..] {
+        [p] => (p.into(), p.into()),
+        [p, t] => (p.into(), t.into()),
+        _ => (String::new(), String::new()),
+    }
+}
+
+/// gost 认识的协议；其余的（包括没写 scheme 的 auto）会被当成“自动”，同时支持 SOCKS5
+const GOST_KNOWN_PROTOCOLS: &[&str] = &[
+    "http", "http2", "https", "socks4", "socks4a", "socks", "socks5", "ss", "ssu", "ss2", "sni", "tcp", "udp", "rtcp", "rudp", "direct",
+    "remote", "forward", "red", "redirect", "redu", "redirectu", "tun", "tap", "ftcp", "dns", "dot", "doh", "relay",
+];
+
+/// 节点是否真的在远端监听。rtcp / rudp 只有在转发链最后一个节点支持远程监听时才如此，
+/// 否则 gost 会退回到在本机监听，等于可以占用服务器上的任意端口
+pub fn gost_remote_listen(node: &str, chain: &[String]) -> bool {
+    let Some(n) = split_gost_node(node) else { return false };
+    let (_, transport) = gost_scheme(n.scheme);
+    if transport != "rtcp" && transport != "rudp" {
+        return false;
+    }
+    let Some(last) = chain.last() else { return false };
+    let (p, t) = split_gost_node(last).map(|n| gost_scheme(n.scheme)).unwrap_or_default();
+    matches!(p.as_str(), "socks" | "socks5") || (transport == "rtcp" && p == "forward" && t == "ssh") || !GOST_KNOWN_PROTOCOLS.contains(&p.as_str())
+}
+
+fn node_path_port(node: &str) -> Option<i64> {
+    split_gost_node(node)?.path.trim_start_matches('/').rsplit_once(':')?.1.parse().ok()
+}
+
+/// 把节点里的外部端口换成实际监听端口：远端监听的换路径里的目标端口，其余换监听端口。
+/// 只动这一处，用户名、密码、目标地址里碰巧相同的数字不受影响
+pub fn replace_gost_port(node: &str, chain: &[String], from: i64, to: i64) -> String {
+    let (old, new) = (format!(":{from}"), format!(":{to}"));
+    let swap_tail = |s: &str| s.strip_suffix(&old).map(|head| format!("{head}{new}"));
+    let Some(n) = split_gost_node(node) else {
+        return match node_listen_port(node) {
+            Some(p) if p == from => node.replacen(&old, &new, 1),
+            _ => node.to_string(),
+        };
+    };
+    if gost_remote_listen(node, chain) && node_path_port(node) == Some(from) {
+        return match swap_tail(n.path) {
+            Some(path) => format!("{}://{}{path}{}", n.scheme, n.netloc, n.rest),
+            None => node.to_string(),
+        };
+    }
+    match swap_tail(n.netloc) {
+        Some(netloc) => format!("{}://{netloc}{}{}", n.scheme, n.path, n.rest),
+        None => node.to_string(),
+    }
+}
+
+/// 普通用户的 gost 自定义节点的额外限制：不能创建网卡 / 透明代理，不能让 gost 读取服务器上的文件
+/// （例如用服务器自己的私钥去登录别的机器）
+pub fn check_gost_tenant(config: &Value) -> R<()> {
+    let nodes = ["ServeNodes", "ChainNodes"].iter().filter_map(|k| config.get(k)?.as_array()).flatten().filter_map(|v| v.as_str());
+    for node in nodes {
+        let scheme = split_gost_node(node).map(|n| n.scheme.to_ascii_lowercase()).unwrap_or_default();
+        if let Some(s) = scheme.split('+').find(|s| matches!(*s, "tun" | "tap" | "ftcp" | "red" | "redirect" | "redu" | "redirectu")) {
+            return Err(format!("不允许使用 {s} 协议：{node}"));
+        }
+        let query = node.split_once('?').map(|(_, q)| q.split('#').next().unwrap_or("")).unwrap_or("");
+        for pair in query.split(['&', ';']) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let (k, v) = (percent_decode(k).trim().to_ascii_lowercase(), percent_decode(v).trim().to_string());
+            let is_file = matches!(k.as_str(), "cert" | "key" | "ca" | "ssh_key" | "ssh_authorized_keys" | "secrets" | "c");
+            if (is_file && !v.is_empty()) || v.starts_with(['/', '.', '~']) && matches!(k.as_str(), "bypass" | "hosts" | "ip" | "dns" | "peer") {
+                return Err(format!("不允许使用读取服务器文件的参数 {k}：{node}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 本地服务（ServeNodes）只能监听分配给该规则的端口。
-/// 只有 rtcp / rudp（在远端监听、转发回本机）可以用路径里的目标端口匹配；
+/// 只有确实在远端监听、转发回本机的 rtcp / rudp 可以用路径里的目标端口匹配；
 /// 其他方式一律看监听端口，否则可以借“目标端口相同”占用服务器上的任意端口。
-fn verify_gost_serve_nodes(port: &Port, nodes: &[String]) -> R<()> {
+fn verify_gost_serve_nodes(port: &Port, nodes: &[String], chain: &[String]) -> R<()> {
     let num = port.display_num();
     for node in nodes {
         let parsed = split_gost_node(node);
@@ -514,16 +593,7 @@ fn verify_gost_serve_nodes(port: &Port, nodes: &[String]) -> R<()> {
             check_gost_query(node, &format!("?{q}"))?;
         }
         let listen_ok = node_listen_port(node) == Some(num);
-        let remote_listen = parsed.as_ref().is_some_and(|n| {
-            let s = n.scheme.to_ascii_lowercase();
-            s.split('+').any(|part| part == "rtcp" || part == "rudp")
-        });
-        let path_ok = remote_listen
-            && parsed
-                .as_ref()
-                .and_then(|n| n.path.trim_start_matches('/').rsplit_once(':').map(|(_, p)| p.to_string()))
-                .and_then(|p| p.parse::<i64>().ok())
-                == Some(num);
+        let path_ok = gost_remote_listen(node, chain) && node_path_port(node) == Some(num);
         if !listen_ok && !path_ok {
             return Err(format!("端口不允许，ServeNode 只能使用端口 {num}：{node}"));
         }
@@ -605,9 +675,18 @@ mod tests {
         assert!(!ok("udp://:53/1.2.3.4:8080"));
         assert!(ok("tcp://:8080/1.2.3.4:22"));
         // rtcp / rudp 在远端监听，转发回本机分配的端口
-        assert!(ok("rtcp://:2222/127.0.0.1:8080"));
-        assert!(ok("rudp://:2222/127.0.0.1:8080"));
-        assert!(!ok("rtcp://:2222/127.0.0.1:22"));
+        let via = |n: &str, chain: &str| validate("gost", &json!({ "ServeNodes": [n], "ChainNodes": [chain] }), &p).is_ok();
+        assert!(via("rtcp://:2222/127.0.0.1:8080", "socks5://1.2.3.4:1080"));
+        assert!(via("rudp://:2222/127.0.0.1:8080", "socks5+tls://1.2.3.4:1080"));
+        assert!(via("rtcp://:2222/127.0.0.1:8080", "forward+ssh://1.2.3.4:22"));
+        assert!(!via("rtcp://:2222/127.0.0.1:22", "socks5://1.2.3.4:1080"));
+        // 没有可用的转发链时 gost 会在本机监听 2222，不能放行
+        assert!(!ok("rtcp://:2222/127.0.0.1:8080"));
+        assert!(!via("rtcp://:2222/127.0.0.1:8080", "http://1.2.3.4:80"));
+        assert!(!via("rudp://:2222/127.0.0.1:8080", "forward+ssh://1.2.3.4:22"));
+        // 实际传输不是 rtcp 的写法同样是本机监听
+        assert!(!via("rtcp+tls://:2222/127.0.0.1:8080", "socks5://1.2.3.4:1080"));
+        assert!(!via("a+rtcp+b://:2222/127.0.0.1:8080", "socks5://1.2.3.4:1080"));
         // 读本地文件 / 代为请求的探测防御参数
         assert!(!ok("http+tls://:8080?probe_resist=file:/etc/shadow"));
         assert!(!ok("http+tls://:8080?probe_resist=File%3A/etc/shadow"));
@@ -616,6 +695,29 @@ mod tests {
         assert!(ok("http+tls://:8080?probe_resist=code:404"));
         assert!(ok("http+tls://:8080?probe_resist=%E4%B8%AD%"));
         assert!(percent_decode("a%中b") == "a%中b");
+    }
+
+    #[test]
+    fn gost_port_replacement() {
+        let socks = vec!["socks5://1.2.3.4:1080".to_string()];
+        let r = |n: &str, chain: &[String]| replace_gost_port(n, chain, 80, 8080);
+        assert_eq!(r("tcp://:80/1.2.3.4:80", &[]), "tcp://:8080/1.2.3.4:80");
+        // 密码里的 :80 不能动
+        assert_eq!(r("http://u:80@:80?x=1", &[]), "http://u:80@:8080?x=1");
+        assert_eq!(r(":80?ttl=1", &[]), ":8080?ttl=1");
+        // 远端监听换目标端口；退回本机监听时换监听端口
+        assert_eq!(r("rtcp://:80/127.0.0.1:80", &socks), "rtcp://:80/127.0.0.1:8080");
+        assert_eq!(r("rtcp://:80/127.0.0.1:80", &[]), "rtcp://:8080/127.0.0.1:80");
+    }
+
+    #[test]
+    fn gost_tenant_restrictions() {
+        let ok = |serve: &str, chain: &str| check_gost_tenant(&json!({"ServeNodes": [serve], "ChainNodes": [chain]})).is_ok();
+        assert!(ok("tcp://:8080", "relay+tls://u:p@1.2.3.4:443?bypass=10.0.0.0/8"));
+        assert!(!ok("tun://:8080?net=10.0.0.1/24", "relay://1.2.3.4:443"));
+        assert!(!ok("redirect://:8080", "relay://1.2.3.4:443"));
+        assert!(!ok("tcp://:8080", "forward+ssh://1.2.3.4:22?ssh%5Fkey=/root/.ssh/id_rsa"));
+        assert!(!ok(":8080?secrets=/etc/shadow", "relay://1.2.3.4:443"));
     }
 
     #[test]

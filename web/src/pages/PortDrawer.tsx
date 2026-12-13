@@ -44,6 +44,12 @@ export function PortDrawer({ server, port, ports, onClose }: { server: Server; p
             {limitsSummary(port.config, port.usage.download + port.usage.upload).length > 0 && (
               <p className="pb-1 text-[12px] text-muted">{limitsSummary(port.config, port.usage.download + port.usage.upload).join(" · ")}</p>
             )}
+            {port.throttle && (
+              <p className="pb-1 text-[12px] text-bad">
+                因到期或超额，当前临时限速：{limitsSummary(port.throttle).join(" · ")}。清零流量、提高配额或延期后自动恢复。
+              </p>
+            )}
+            {!port.is_active && <p className="pb-1 text-[12px] text-muted">端口已停用，重新启用后会自动部署转发。</p>}
             <Tabs
               className="-mb-px mt-1 border-b-0"
               value={tab}
@@ -122,7 +128,7 @@ function PortSettings({ server, port, onDeleted }: { server: Server; port: Port;
       <Field label="备注">
         <Input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="例如：客户 A 的香港中转" />
       </Field>
-      <Switch checked={active} onChange={setActive} label="启用端口" />
+      <Switch checked={active} onChange={setActive} label="启用端口（关闭后转发会停止，配置保留）" />
       <fieldset className="stack rounded-box border border-line p-3.5 pt-2">
         <legend className="px-1 text-[12.5px] font-[560] text-ink-2">到期、配额与限速</legend>
         <LimitsEditor value={limits} onChange={setLimits} speed />

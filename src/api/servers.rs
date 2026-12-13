@@ -24,10 +24,15 @@ fn public_config(cfg: &Value) -> Value {
             }
         }
     }
+    if let Some(Value::Object(sys)) = out.get_mut("system") {
+        if sys.contains_key("msg") {
+            sys.insert("msg".into(), json!("服务器暂时无法连接，请联系管理员"));
+        }
+    }
     Value::Object(out)
 }
 
-fn server_json(c: &Connection, s: &Server, user: &User, live: Value) -> rusqlite::Result<Value> {
+fn server_json(c: &Connection, s: &Server, user: &User, mut live: Value) -> rusqlite::Result<Value> {
     let admin = user.is_admin();
     if admin {
         let (ports, rules, users): (i64, i64, i64) = c.query_row(
@@ -62,6 +67,7 @@ fn server_json(c: &Connection, s: &Server, user: &User, live: Value) -> rusqlite
             "live": live,
         }))
     } else {
+        metrics::hide_error(&mut live);
         let (ports, down, up): (i64, i64, i64) = c.query_row(
             "SELECT count(*), coalesce(sum(u.download), 0), coalesce(sum(u.upload), 0)
              FROM port_users pu JOIN ports p ON p.id = pu.port_id LEFT JOIN port_usage u ON u.port_id = p.id
@@ -160,12 +166,12 @@ pub async fn create(State(st): State<AppState>, SuperUser(_): SuperUser, Json(b)
     let id = st
         .db
         .call(move |c| {
+            let id = db::next_server_id(c)?;
             c.execute(
-                "INSERT INTO servers (name, address, ssh_host, ssh_port, ssh_user, ssh_password, sudo_password, ssh_key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![name, address, host, port, user, pw, sudo, key],
+                "INSERT INTO servers (id, name, address, ssh_host, ssh_port, ssh_user, ssh_password, sudo_password, ssh_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![id, name, address, host, port, user, pw, sudo, key],
             )?;
-            let id = c.last_insert_rowid();
             Ok(id)
         })
         .await?;
@@ -256,20 +262,25 @@ pub async fn update(State(st): State<AppState>, AdminUser(u): AdminUser, Path(id
 
 /// 更新功能禁用开关等（旧版 PUT /servers/{id}/config）
 pub async fn update_config(State(st): State<AppState>, AdminUser(u): AdminUser, Path(id): Path<i64>, Json(b): Json<Map<String, Value>>) -> ApiResult<Json<Value>> {
-    st.db
+    let firewall_off = st
+        .db
         .call(move |c| {
-            server_for(c, &u, id)?;
+            let before = server_for(c, &u, id)?.disable_firewall();
             db::patch_server_config(c, id, |cfg| {
                 for (k, v) in b {
-                    let allowed = k.strip_suffix("_disabled").is_some_and(|m| METHODS.contains(&m));
+                    let allowed = k == "disable_firewall" || k.strip_suffix("_disabled").is_some_and(|m| METHODS.contains(&m));
                     if allowed {
                         cfg.insert(k, Value::Bool(v.as_bool().unwrap_or(false)));
                     }
                 }
             })?;
-            Ok(())
+            Ok(!before && db::get_server(c, id)?.is_some_and(|s| s.disable_firewall()))
         })
         .await?;
+    if firewall_off {
+        // 刚打开“关闭系统防火墙”：重新初始化一次使其生效
+        st.worker.submit(id, Job::Init);
+    }
     st.events.send(Event::Server { server_id: id });
     Ok(Json(json!({ "ok": true })))
 }
@@ -288,7 +299,8 @@ pub async fn remove(State(st): State<AppState>, SuperUser(u): SuperUser, Path(id
     Ok(Json(json!({ "ok": true })))
 }
 
-pub async fn connect(State(st): State<AppState>, CurrentUser(u): CurrentUser, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+/// 重连会断开正在执行的 SSH 操作，只允许管理员
+pub async fn connect(State(st): State<AppState>, AdminUser(u): AdminUser, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
     st.db.call(move |c| server_for(c, &u, id).map(|_| ()).map_err(Into::into)).await?;
     st.ssh.invalidate(id).await;
     st.worker.submit(id, Job::Connect);

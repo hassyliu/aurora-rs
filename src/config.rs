@@ -51,8 +51,17 @@ pub struct Config {
 
 impl Config {
     pub fn prepare(&mut self) -> Result<()> {
+        let existed = self.data_dir.exists();
         std::fs::create_dir_all(&self.data_dir)
             .with_context(|| format!("无法创建数据目录 {}", self.data_dir.display()))?;
+        // 目录里有 SSH 凭据和登录密钥。只收紧面板自己新建的目录，已有目录的权限由管理员决定
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.data_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        #[cfg(not(unix))]
+        let _ = existed;
         std::fs::create_dir_all(self.tools_dir())?;
         if self.dns_server.is_none() {
             // 兼容旧版环境变量

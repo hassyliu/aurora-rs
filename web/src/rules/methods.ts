@@ -39,6 +39,7 @@ export const RULE_STATUS: Record<string, { label: string; tone: "ok" | "warn" | 
   pending: { label: "等待部署", tone: "warn" },
   applying: { label: "部署中", tone: "warn" },
   failed: { label: "失败", tone: "bad" },
+  disabled: { label: "端口已停用", tone: undefined },
 };
 
 export function ruleStatus(r: Rule | null) {

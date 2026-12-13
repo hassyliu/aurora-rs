@@ -16,6 +16,7 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
+        restrict_permissions(path)?;
         let conn = Connection::open(path).with_context(|| format!("无法打开数据库 {}", path.display()))?;
         Self::init(conn)
     }
@@ -59,6 +60,48 @@ impl Db {
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard)
     }
+}
+
+/// 覆盖导入前备份现有数据库（空库不备份），返回备份文件路径
+pub fn backup_before_overwrite(c: &Connection, db_path: &Path) -> Result<Option<std::path::PathBuf>> {
+    let users: i64 = c.query_row("SELECT count(*) FROM users", [], |r| r.get(0))?;
+    if users == 0 {
+        return Ok(None);
+    }
+    let mut name = db_path.as_os_str().to_owned();
+    name.push(format!(".before-import-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    let dest = std::path::PathBuf::from(name);
+    // 先以 600 建好空文件再写入（VACUUM INTO 允许目标是空文件）
+    restrict_permissions(&dest)?;
+    c.execute("VACUUM INTO ?1", [dest.to_string_lossy()]).context("备份现有数据库失败")?;
+    Ok(Some(dest))
+}
+
+/// 数据库里有明文的 SSH 密码和私钥，只允许运行面板的用户读取。
+/// 新库先以 600 建好空文件；SQLite 创建 -wal / -shm 时会沿用主文件的权限。
+fn restrict_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("无法打开数据库 {}", path.display()))?;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            let p = Path::new(&p);
+            if p.exists() {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))
+                    .with_context(|| format!("无法收紧 {} 的权限", p.display()))?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 const SCHEMA_V1: &str = r#"
@@ -186,6 +229,41 @@ CREATE TABLE landings (
 CREATE INDEX idx_landings_user ON landings(user_id);
 "#;
 
+/// v3：
+/// - users.token_key：写进登录令牌，改密码就换一个，旧令牌随之失效；
+///   用户 id 会被复用（删除 id 最大的用户后再新建），只认 id 的旧令牌会变成新用户
+/// - remote_tasks：还没在被控机上完成的清理 / 限速，失败或面板重启后继续重试
+/// - id_floor：已删除服务器用过的最大 id，保证新服务器不复用（队列、连接都以 id 为键）
+const SCHEMA_V3: &str = r#"
+ALTER TABLE users ADD COLUMN token_key TEXT NOT NULL DEFAULT '';
+UPDATE users SET token_key = lower(hex(randomblob(16)));
+CREATE TRIGGER users_token_key_insert AFTER INSERT ON users BEGIN
+    UPDATE users SET token_key = lower(hex(randomblob(16))) WHERE id = NEW.id;
+END;
+CREATE TRIGGER users_token_key_password AFTER UPDATE OF hashed_password ON users
+WHEN NEW.hashed_password <> OLD.hashed_password BEGIN
+    UPDATE users SET token_key = lower(hex(randomblob(16))) WHERE id = NEW.id;
+END;
+
+CREATE TABLE remote_tasks (
+    server_id  INTEGER NOT NULL,
+    port_num   INTEGER NOT NULL,
+    kind       TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (server_id, port_num, kind)
+) WITHOUT ROWID;
+
+CREATE TABLE id_floor (
+    name TEXT PRIMARY KEY,
+    last INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TRIGGER servers_deleted AFTER DELETE ON servers BEGIN
+    INSERT INTO id_floor (name, last) VALUES ('servers', OLD.id)
+        ON CONFLICT(name) DO UPDATE SET last = max(last, excluded.last);
+    DELETE FROM remote_tasks WHERE server_id = OLD.id;
+END;
+"#;
+
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
@@ -195,6 +273,10 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version < 2 {
         conn.execute_batch(&format!("BEGIN; {SCHEMA_V2} PRAGMA user_version = 2; COMMIT;"))
             .context("升级数据库结构（v2 落地）失败")?;
+    }
+    if version < 3 {
+        conn.execute_batch(&format!("BEGIN; {SCHEMA_V3} PRAGMA user_version = 3; COMMIT;"))
+            .context("升级数据库结构（v3）失败")?;
     }
     Ok(())
 }
@@ -216,11 +298,14 @@ pub struct User {
     pub is_superuser: bool,
     pub notes: Option<String>,
     pub created_at: i64,
+    /// 登录令牌的绑定值，见 SCHEMA_V3
+    #[serde(skip)]
+    pub token_key: String,
 }
 
 impl User {
     pub const COLS: &'static str =
-        "id, email, first_name, last_name, hashed_password, is_active, is_ops, is_superuser, notes, created_at";
+        "id, email, first_name, last_name, hashed_password, is_active, is_ops, is_superuser, notes, created_at, token_key";
 
     pub fn from_row(r: &Row) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -234,6 +319,7 @@ impl User {
             is_superuser: r.get(7)?,
             notes: r.get(8)?,
             created_at: r.get(9)?,
+            token_key: r.get(10)?,
         })
     }
 
@@ -298,6 +384,11 @@ impl Server {
 
     pub fn method_disabled(&self, method: &str) -> bool {
         self.config.get(format!("{method}_disabled")).and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+
+    /// 初始化时是否关闭被控机自带的防火墙（firewalld / ufw），默认不动
+    pub fn disable_firewall(&self) -> bool {
+        self.config.get("disable_firewall").and_then(|v| v.as_bool()).unwrap_or(false)
     }
 
     pub fn arch(&self) -> Option<&str> {
@@ -428,6 +519,54 @@ pub fn get_user_by_email(c: &Connection, email: &str) -> Result<Option<User>> {
     .optional()?)
 }
 
+/// 邮箱是否已被别人占用。登录按不区分大小写匹配，所以这里也必须不区分，
+/// 否则把自己的邮箱改成别人的大小写变体就能让对方登录不上
+pub fn email_taken(c: &Connection, email: &str, except_id: Option<i64>) -> Result<bool> {
+    let n: i64 = c.query_row(
+        "SELECT count(*) FROM users WHERE lower(email) = lower(?1) AND id IS NOT ?2",
+        params![email.trim(), except_id],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// 新服务器使用的 id（不复用已删除的）
+pub fn next_server_id(c: &Connection) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT max(coalesce((SELECT max(id) FROM servers), 0), coalesce((SELECT last FROM id_floor WHERE name = 'servers'), 0)) + 1",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+// ---- 被控机待办：数据库里已经生效、但还没在被控机上执行成功的操作 ----
+
+/// 停止端口上的转发并清理规则
+pub const TASK_CLEAN: &str = "clean";
+/// 让 tc 限速与端口配置一致（端口已删除则取消限速）
+pub const TASK_TC: &str = "tc";
+
+pub fn add_remote_task(c: &Connection, server_id: i64, port_num: i64, kind: &str) -> Result<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO remote_tasks (server_id, port_num, kind) VALUES (?1, ?2, ?3)",
+        params![server_id, port_num, kind],
+    )?;
+    Ok(())
+}
+
+pub fn finish_remote_task(c: &Connection, server_id: i64, port_num: i64, kind: &str) -> Result<()> {
+    c.execute(
+        "DELETE FROM remote_tasks WHERE server_id = ?1 AND port_num = ?2 AND kind = ?3",
+        params![server_id, port_num, kind],
+    )?;
+    Ok(())
+}
+
+pub fn list_remote_tasks(c: &Connection, server_id: i64) -> Result<Vec<(i64, String)>> {
+    let mut st = c.prepare("SELECT port_num, kind FROM remote_tasks WHERE server_id = ?1 ORDER BY created_at, port_num")?;
+    Ok(st.query_map([server_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
 pub fn get_server(c: &Connection, id: i64) -> Result<Option<Server>> {
     Ok(c.query_row(&format!("SELECT {} FROM servers WHERE id = ?1", Server::COLS), [id], Server::from_row)
         .optional()?)
@@ -511,6 +650,32 @@ pub fn save_usage(c: &Connection, u: &PortUsage) -> Result<()> {
          ON CONFLICT(port_id) DO UPDATE SET download = excluded.download, upload = excluded.upload,
            download_accumulate = excluded.download_accumulate, upload_accumulate = excluded.upload_accumulate",
         params![u.port_id, u.download, u.upload, u.download_accumulate, u.upload_accumulate],
+    )?;
+    Ok(())
+}
+
+/// 清零用量。不去动被控机上的计数器，而是把它们当前的读数记成负的基线：
+/// 用量 = 计数器 + accumulate，所以 SSH 断开时清零同样有效，IPv4 / IPv6 也不会漏
+pub fn zero_usage(c: &Connection, port_id: i64) -> Result<()> {
+    let u = get_usage(c, port_id)?;
+    save_usage(
+        c,
+        &PortUsage {
+            port_id,
+            download: 0,
+            upload: 0,
+            download_accumulate: u.download_accumulate - u.download,
+            upload_accumulate: u.upload_accumulate - u.upload,
+        },
+    )
+}
+
+/// 被控机上该端口的计数器已经从 0 开始（规则刚重建或删除）：以当前用量为新基线
+pub fn rebase_usage(c: &Connection, server_id: i64, port_num: i64) -> Result<()> {
+    c.execute(
+        "UPDATE port_usage SET download_accumulate = download, upload_accumulate = upload
+         WHERE port_id = (SELECT id FROM ports WHERE server_id = ?1 AND num = ?2)",
+        [server_id, port_num],
     )?;
     Ok(())
 }
@@ -708,4 +873,87 @@ pub fn detach_landing(c: &Connection, landing_id: i64) -> Result<usize> {
         "UPDATE forward_rules SET config = json_remove(config, '$.landing_id') WHERE json_extract(config, '$.landing_id') = ?1",
         [landing_id],
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 从 v2 升级：已有用户、规则都保留，并各自得到不同的令牌密钥
+    #[test]
+    fn upgrades_v2_database() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(&format!("{SCHEMA_V1} {SCHEMA_V2} PRAGMA user_version = 2;")).unwrap();
+        c.execute_batch("INSERT INTO users (email, hashed_password) VALUES ('a@x', 'h'), ('b@x', 'h');").unwrap();
+        migrate(&c).unwrap();
+        migrate(&c).unwrap();
+        let (a, b) = (get_user(&c, 1).unwrap().unwrap(), get_user(&c, 2).unwrap().unwrap());
+        assert_eq!(a.token_key.len(), 32);
+        assert_ne!(a.token_key, b.token_key);
+    }
+
+    #[test]
+    fn token_key_rotation_and_email() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_sync(|c| {
+            c.execute("INSERT INTO users (email, hashed_password) VALUES ('A@x.com', 'h1')", [])?;
+            let k1 = get_user(c, 1)?.unwrap().token_key;
+            c.execute("UPDATE users SET notes = 'n' WHERE id = 1", [])?;
+            assert_eq!(get_user(c, 1)?.unwrap().token_key, k1);
+            c.execute("UPDATE users SET hashed_password = 'h2' WHERE id = 1", [])?;
+            let k2 = get_user(c, 1)?.unwrap().token_key;
+            assert_ne!(k1, k2);
+            // 删除后 id 被新用户复用，但旧令牌的密钥对不上
+            c.execute("DELETE FROM users WHERE id = 1", [])?;
+            c.execute("INSERT INTO users (email, hashed_password) VALUES ('b@x.com', 'h2')", [])?;
+            let reused = get_user(c, 1)?.unwrap();
+            assert!(!reused.token_key.is_empty() && reused.token_key != k2);
+
+            assert!(email_taken(c, " B@X.com ", None)?);
+            assert!(!email_taken(c, "B@x.com", Some(1))?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn server_ids_are_not_reused() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_sync(|c| {
+            let add = |c: &Connection| -> Result<i64> {
+                let id = next_server_id(c)?;
+                c.execute("INSERT INTO servers (id, name, address, ssh_host) VALUES (?1, 's' || ?1, 'a', 'h' || ?1)", [id])?;
+                Ok(id)
+            };
+            assert_eq!((add(c)?, add(c)?), (1, 2));
+            add_remote_task(c, 2, 80, TASK_CLEAN)?;
+            add_remote_task(c, 2, 80, TASK_CLEAN)?;
+            assert_eq!(list_remote_tasks(c, 2)?.len(), 1);
+            c.execute("DELETE FROM servers WHERE id = 2", [])?;
+            assert!(list_remote_tasks(c, 2)?.is_empty());
+            assert_eq!(add(c)?, 3);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn backup_contains_data() {
+        let dir = std::env::temp_dir().join(format!("aurora-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("aurora.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.call_sync(|c| {
+                assert!(backup_before_overwrite(c, &path)?.is_none());
+                c.execute("INSERT INTO users (email, hashed_password) VALUES ('a@x', 'h')", [])?;
+                let bak = backup_before_overwrite(c, &path)?.unwrap();
+                let n: i64 = Connection::open(&bak)?.query_row("SELECT count(*) FROM users", [], |r| r.get(0))?;
+                assert_eq!(n, 1);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

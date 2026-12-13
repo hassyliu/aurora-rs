@@ -13,6 +13,7 @@ const STATUS: [string, string, string][] = [
   ["applying", "部署中", "bg-info"],
   ["pending", "等待部署", "bg-warn"],
   ["failed", "失败", "bg-bad"],
+  ["disabled", "已停用", "bg-line-strong"],
 ];
 
 /** 一条横向的数字带：用竖线分隔，而不是一排卡片 */

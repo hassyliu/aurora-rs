@@ -59,7 +59,7 @@ export function UserPage() {
                     variant="danger"
                     loading={clear.isPending}
                     onClick={async () => {
-                      if (await confirm({ title: `清空 ${u.email} 的所有端口？`, body: "删除该用户端口上的转发、清零流量，并取消所有服务器和端口分配。账号保留。", confirm: "清空", danger: true }))
+                      if (await confirm({ title: `清空 ${u.email} 的所有端口？`, body: "删除该用户端口上的转发、清零流量，并取消所有服务器和端口分配。与其他用户共用的端口只取消分配，转发和流量不动。账号保留。", confirm: "清空", danger: true }))
                         clear.mutate();
                     }}
                   >
